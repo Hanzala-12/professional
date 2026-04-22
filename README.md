@@ -14,28 +14,28 @@ The core novelty lies in the **graph construction strategy**: individual flows b
 
 ## Project Structure
 
-```
+```text
 encrypted-traffic-malware-classification-gnn/
-├── data/
-│   ├── raw/               ← place CIC-IDS2017 CSVs here
-│   ├── processed/         ← clean_flows.csv + scaler/encoder artefacts
-│   └── splits/            ← train.pt  val.pt  test.pt
-├── src/
-│   ├── preprocess.py      ← Step 1: data cleaning + feature selection
-│   ├── graph_builder.py   ← Step 2: flow → graph conversion
-│   ├── model.py           ← Step 3: TrafficGNN + BaselineMLP
-│   ├── train.py           ← Step 4: training loop
-│   ├── evaluate.py        ← Step 5: metrics + all plots
-│   └── predict.py         ← Step 9: single-sample inference CLI
-├── notebooks/
-│   └── eda.py             ← Exploratory Data Analysis
-├── results/
-│   ├── best_model_gnn.pt
-│   ├── best_model_mlp.pt
-│   ├── metrics.txt
-│   └── plots/
-├── requirements.txt
-└── README.md
+|-- data/
+|   |-- raw/               CIC-IDS2017 CSV files
+|   |-- processed/         Cleaned features and preprocessing artifacts
+|   `-- splits/            train.pt, val.pt, test.pt
+|-- src/
+|   |-- preprocess.py      Data cleaning and feature preparation
+|   |-- graph_builder.py   Flow-to-graph construction
+|   |-- model.py           TrafficGNN and MLP baselines
+|   |-- train.py           Training pipeline
+|   |-- evaluate.py        Metrics and plot generation
+|   `-- predict.py         Single-sample inference CLI
+|-- notebooks/
+|   `-- eda.py             Exploratory analysis
+|-- results/
+|   |-- best_model_gnn.pt
+|   |-- best_model_mlp.pt
+|   |-- metrics.txt
+|   `-- plots/
+|-- requirements.txt
+`-- README.md
 ```
 
 ---
@@ -304,3 +304,4 @@ Dataset: CIC-IDS2017 (University of New Brunswick)
 ---
 
 *All code is reproducible with `seed=42`. No decryption or payload inspection is ever performed.*
+
