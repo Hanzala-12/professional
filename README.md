@@ -15,7 +15,7 @@ The core novelty lies in the **graph construction strategy**: individual flows b
 ## 🗂️ Project Structure
 
 ```
-encrypted-traffic-gnn/
+encrypted-traffic-malware-classification-gnn/
 ├── data/
 │   ├── raw/               ← place CIC-IDS2017 CSVs here
 │   ├── processed/         ← clean_flows.csv + scaler/encoder artefacts
