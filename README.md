@@ -4,7 +4,7 @@
 
 ---
 
-## 📖 Abstract
+## Abstract
 
 This project presents an end-to-end GNN-based system for classifying encrypted network traffic into six categories (Benign, DoS/DDoS, PortScan, Bot, WebAttack/BruteForce, Infiltration) using **only flow-level metadata** — packet counts, inter-arrival times, header lengths, and TCP flag statistics. Privacy is preserved by design: no payload bytes, no IP addresses, and no MAC addresses are ever used as model inputs.
 
@@ -12,7 +12,7 @@ The core novelty lies in the **graph construction strategy**: individual flows b
 
 ---
 
-## 🗂️ Project Structure
+## Project Structure
 
 ```
 encrypted-traffic-malware-classification-gnn/
@@ -40,7 +40,7 @@ encrypted-traffic-malware-classification-gnn/
 
 ---
 
-## 🏗️ Architecture
+## Architecture
 
 ```
  RAW FLOW CSV (no payload)
@@ -78,7 +78,7 @@ encrypted-traffic-malware-classification-gnn/
 
 ---
 
-## ⚙️ Installation
+## Installation
 
 ### 1. Clone / set up
 
@@ -109,7 +109,7 @@ pip install -r requirements.txt
 
 ---
 
-## 📥 Dataset Download
+## Dataset Download
 
 1. Visit: https://www.unb.ca/cic/datasets/ids-2017.html
 2. Download the **GeneratedLabelledFlows.zip**
@@ -130,7 +130,7 @@ data/raw/
 
 ---
 
-## 🚀 Running the Pipeline
+## Running the Pipeline
 
 Run steps in order:
 
@@ -161,7 +161,7 @@ python src/predict.py --csv data/raw/Friday-WorkingHours-Morning.pcap_ISCX.csv
 
 ---
 
-## 📊 Results
+## Results
 
 > Fill in after training. Targets based on CIC-IDS2017 literature.
 
@@ -186,7 +186,7 @@ python src/predict.py --csv data/raw/Friday-WorkingHours-Morning.pcap_ISCX.csv
 
 ---
 
-## 📁 Output Files
+## Output Files
 
 | File | Description |
 |------|-------------|
@@ -210,7 +210,7 @@ python src/predict.py --csv data/raw/Friday-WorkingHours-Morning.pcap_ISCX.csv
 
 ---
 
-## ⚠️ Constraints & Design Decisions
+## Constraints & Design Decisions
 
 | Constraint | Implementation |
 |-----------|---------------|
@@ -222,7 +222,7 @@ python src/predict.py --csv data/raw/Friday-WorkingHours-Morning.pcap_ISCX.csv
 
 ---
 
-## 🔬 Limitations & Future Work
+## Limitations & Future Work
 
 ### Current Limitations
 
@@ -242,7 +242,7 @@ python src/predict.py --csv data/raw/Friday-WorkingHours-Morning.pcap_ISCX.csv
 
 ---
 
-## 🛡️ Deployment Context & Threat Model
+## Deployment Context & Threat Model
 
 > See [THREAT_MODEL.md](./THREAT_MODEL.md) for the full standalone document.
 
@@ -282,7 +282,7 @@ at any network chokepoint without legal or privacy concerns.
 
 ---
 
-## 📚 References
+## References
 
 1. **Sharafaldin, I., Lashkari, A. H., & Ghorbani, A. A.** (2018). Toward generating a new intrusion detection dataset and intrusion traffic characterization. *ICISSP*. → [CIC-IDS2017 dataset](https://www.unb.ca/cic/datasets/ids-2017.html)
 
@@ -296,7 +296,7 @@ at any network chokepoint without legal or privacy concerns.
 
 ---
 
-## 👤 Author
+## Author
 
 Academic project – AI/ML Cybersecurity  
 Dataset: CIC-IDS2017 (University of New Brunswick)
