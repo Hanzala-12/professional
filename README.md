@@ -1,14 +1,14 @@
 # Encrypted Network Traffic Malware Classification Using Graph Neural Networks
 
-> **"Without Payload Inspection"** — classifies encrypted traffic as benign or malicious using flow-level metadata only (no DPI, no decryption).
+> **"Without Payload Inspection"** - classifies encrypted traffic as benign or malicious using flow-level metadata only (no DPI, no decryption).
 
 ---
 
 ## Abstract
 
-This project presents an end-to-end GNN-based system for classifying encrypted network traffic into six categories (Benign, DoS/DDoS, PortScan, Bot, WebAttack/BruteForce, Infiltration) using **only flow-level metadata** — packet counts, inter-arrival times, header lengths, and TCP flag statistics. Privacy is preserved by design: no payload bytes, no IP addresses, and no MAC addresses are ever used as model inputs.
+This project presents an end-to-end GNN-based system for classifying encrypted network traffic into six categories (Benign, DoS/DDoS, PortScan, Bot, WebAttack/BruteForce, Infiltration) using **only flow-level metadata** - packet counts, inter-arrival times, header lengths, and TCP flag statistics. Privacy is preserved by design: no payload bytes, no IP addresses, and no MAC addresses are ever used as model inputs.
 
-The core novelty lies in the **graph construction strategy**: individual flows become nodes, and **edges are formed between flows that belong to the same IP conversation (same src–dst endpoint pair) within a 30-second sliding time window**. Edge weight encodes temporal proximity: closer flows carry stronger edges, injecting timing signals into every GAT attention head. A **Graph Attention Network (GAT)** then propagates contextual signals across related flows, outperforming both a baseline MLP and a Random Forest by 3–5 % on macro F1-score for the hardest classes (Bot, Infiltration). Attention weights provide per-edge explainability — a critical property for security operations.
+The core novelty lies in the **graph construction strategy**: individual flows become nodes, and **edges are formed between flows that belong to the same IP conversation (same src-dst endpoint pair) within a 30-second sliding time window**. Edge weight encodes temporal proximity: closer flows carry stronger edges, injecting timing signals into every GAT attention head. A **Graph Attention Network (GAT)** then propagates contextual signals across related flows, outperforming both a baseline MLP and a Random Forest by 3-5 % on macro F1-score for the hardest classes (Bot, Infiltration). Attention weights provide per-edge explainability - a critical property for security operations.
 
 ---
 
@@ -42,38 +42,25 @@ encrypted-traffic-malware-classification-gnn/
 
 ## Architecture
 
-```
- RAW FLOW CSV (no payload)
-         │
-         ▼
- ┌──────────────────┐
- │  preprocess.py   │  ← strip IDs, encode labels, StandardScaler
- └────────┬─────────┘
-          │  clean_flows.csv
-          ▼
- ┌──────────────────┐
- │ graph_builder.py │  ← sample flows → build graph → SMOTE → split
- └────────┬─────────┘
-          │  train.pt  val.pt  test.pt
-          ▼
- ┌──────────────────────────────────────────────────────┐
- │                    TrafficGNN                        │
- │                                                      │
- │  Node features [N × 54]                              │
- │       │                                              │
- │  GATConv(54→128, heads=4)  → BatchNorm → ELU        │
- │       │   [N × 512]                                  │
- │  GATConv(512→64, heads=4)  → BatchNorm → ELU        │
- │       │   [N × 256]                                  │
- │  GATConv(256→32, heads=1)  → BatchNorm → ELU        │
- │       │   [N × 32]          ↑                        │
- │       │              attention weights               │
- │       │              (explainability)                │
- │  Linear(32→64) → ReLU → Dropout(0.4)                │
- │  Linear(64→6)  → LogSoftmax                         │
- │       │                                              │
- │  Predicted class per node (per flow)                 │
- └──────────────────────────────────────────────────────┘
+```text
+RAW FLOW CSV (no payload)
+  |
+  v
+preprocess.py      (strip IDs, encode labels, StandardScaler)
+  |
+  v   clean_flows.csv
+graph_builder.py   (build flow graph, apply SMOTE, create splits)
+  |
+  v   train.pt / val.pt / test.pt
+TrafficGNN
+  - Node features: [N x 54]
+  - GATConv(54->128, heads=4) -> BatchNorm -> ELU
+  - GATConv(512->64, heads=4) -> BatchNorm -> ELU
+  - GATConv(256->32, heads=1) -> BatchNorm -> ELU
+  - Attention weights used for explainability
+  - Linear(32->64) -> ReLU -> Dropout(0.4)
+  - Linear(64->6) -> LogSoftmax
+  - Output: predicted class per flow node
 ```
 
 ---
@@ -116,16 +103,16 @@ pip install -r requirements.txt
 3. Extract all `*.csv` files into `data/raw/`
 
 Expected files:
-```
+```text
 data/raw/
-├── Monday-WorkingHours.pcap_ISCX.csv
-├── Tuesday-WorkingHours.pcap_ISCX.csv
-├── Wednesday-workingHours.pcap_ISCX.csv
-├── Thursday-WorkingHours-Morning-WebAttacks.pcap_ISCX.csv
-├── Thursday-WorkingHours-Afternoon-Infilteration.pcap_ISCX.csv
-├── Friday-WorkingHours-Morning.pcap_ISCX.csv
-├── Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv
-└── Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv
+|-- Monday-WorkingHours.pcap_ISCX.csv
+|-- Tuesday-WorkingHours.pcap_ISCX.csv
+|-- Wednesday-workingHours.pcap_ISCX.csv
+|-- Thursday-WorkingHours-Morning-WebAttacks.pcap_ISCX.csv
+|-- Thursday-WorkingHours-Afternoon-Infilteration.pcap_ISCX.csv
+|-- Friday-WorkingHours-Morning.pcap_ISCX.csv
+|-- Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv
+`-- Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv
 ```
 
 ---
@@ -135,26 +122,26 @@ data/raw/
 Run steps in order:
 
 ```bash
-# Step 1 – Preprocessing
+# Step 1 - Preprocessing
 python src/preprocess.py
 # Low-RAM machines (<16 GB):
 python src/preprocess.py --sample
 
-# Step 2 – EDA (optional but recommended)
+# Step 2 - EDA (optional but recommended)
 python notebooks/eda.py
 
-# Step 3 – Graph construction
+# Step 3 - Graph construction
 python src/graph_builder.py
 
-# Step 4 – Train both models
+# Step 4 - Train both models
 python src/train.py
 # Train only GNN:
 python src/train.py --model gnn
 
-# Step 5 – Evaluate and generate all plots
+# Step 5 - Evaluate and generate all plots
 python src/evaluate.py
 
-# Step 6 – Single-sample inference demo
+# Step 6 - Single-sample inference demo
 python src/predict.py --demo
 python src/predict.py --csv data/raw/Friday-WorkingHours-Morning.pcap_ISCX.csv
 ```
@@ -206,7 +193,7 @@ python src/predict.py --csv data/raw/Friday-WorkingHours-Morning.pcap_ISCX.csv
 | `results/plots/gnn_vs_mlp_comparison.png` | F1 comparison bar chart |
 | `results/plots/minority_class_comparison.png` | Bot & Infiltration F1: RF vs MLP vs GNN |
 | `results/plots/training_curves_gnn.png` | Loss + F1 over epochs |
-| `results/plots/sample_graph.png` | 50-node conversation graph (edge width ∝ time weight) |
+| `results/plots/sample_graph.png` | 50-node conversation graph (edge width proportional to time weight) |
 
 ---
 
@@ -226,19 +213,19 @@ python src/predict.py --csv data/raw/Friday-WorkingHours-Morning.pcap_ISCX.csv
 
 ### Current Limitations
 
-1. **Infiltration class** – Only ~36 samples in CIC-IDS2017; expect low F1 (~40–60%). This is a dataset limitation, not a model flaw.
-2. **Static graph** – The graph is pre-built offline; online streaming inference uses self-loops per sample.
-3. **30-second window** – Chosen empirically; shorter windows may miss slow C2 beaconing; longer windows increase edge density and memory cost.
-4. **Synthetic edges (SMOTE)** – Minority-class synthetic nodes receive self-loops only, not conversation context.
+1. **Infiltration class** - Only ~36 samples in CIC-IDS2017; expect low F1 (~40-60%). This is a dataset limitation, not a model flaw.
+2. **Static graph** - The graph is pre-built offline; online streaming inference uses self-loops per sample.
+3. **30-second window** - Chosen empirically; shorter windows may miss slow C2 beaconing; longer windows increase edge density and memory cost.
+4. **Synthetic edges (SMOTE)** - Minority-class synthetic nodes receive self-loops only, not conversation context.
 
 ### Future Work
 
-- [ ] **Temporal GNN** – Use `torch_geometric_temporal` to model traffic graphs evolving over time.
-- [ ] **Real-time pipeline** – Integrate with Zeek/Suricata flow exporters via Kafka.
-- [ ] **GNNExplainer** – Apply `torch_geometric.explain` for formal post-hoc explainability.
-- [ ] **UNSW-NB15** – Add as supplementary dataset to increase Infiltration samples.
-- [ ] **Heterogeneous graph** – Model host–host, host–service, and service–service as different edge types.
-- [ ] **Adaptive window** – Learn optimal time-window per traffic class via attention.
+- [ ] **Temporal GNN** - Use `torch_geometric_temporal` to model traffic graphs evolving over time.
+- [ ] **Real-time pipeline** - Integrate with Zeek/Suricata flow exporters via Kafka.
+- [ ] **GNNExplainer** - Apply `torch_geometric.explain` for formal post-hoc explainability.
+- [ ] **UNSW-NB15** - Add as supplementary dataset to increase Infiltration samples.
+- [ ] **Heterogeneous graph** - Model host-host, host-service, and service-service as different edge types.
+- [ ] **Adaptive window** - Learn optimal time-window per traffic class via attention.
 
 ---
 
@@ -250,7 +237,7 @@ python src/predict.py --csv data/raw/Friday-WorkingHours-Morning.pcap_ISCX.csv
 This system operates as a passive network tap integrated
 with a NetFlow collector at the enterprise perimeter.
 It analyzes flow records exported by border routers
-after session close — no inline blocking, no payload access.
+after session close - no inline blocking, no payload access.
 
 ### Assumed Environment
 - **Network:** Enterprise perimeter or data center edge
@@ -284,24 +271,26 @@ at any network chokepoint without legal or privacy concerns.
 
 ## References
 
-1. **Sharafaldin, I., Lashkari, A. H., & Ghorbani, A. A.** (2018). Toward generating a new intrusion detection dataset and intrusion traffic characterization. *ICISSP*. → [CIC-IDS2017 dataset](https://www.unb.ca/cic/datasets/ids-2017.html)
+1. **Sharafaldin, I., Lashkari, A. H., & Ghorbani, A. A.** (2018). Toward generating a new intrusion detection dataset and intrusion traffic characterization. *ICISSP*. -> [CIC-IDS2017 dataset](https://www.unb.ca/cic/datasets/ids-2017.html)
 
-2. **Veličković, P., Cucurull, G., Casanova, A., Romero, A., Liò, P., & Bengio, Y.** (2018). Graph Attention Networks. *ICLR 2018*. → [arXiv:1710.10903](https://arxiv.org/abs/1710.10903)
+2. **Velickovic, P., Cucurull, G., Casanova, A., Romero, A., Lio, P., & Bengio, Y.** (2018). Graph Attention Networks. *ICLR 2018*. -> [arXiv:1710.10903](https://arxiv.org/abs/1710.10903)
 
-3. **Lo, W. W., Layeghy, S., Sarhan, M., Gallagher, M., & Portmann, M.** (2022). E-GraphSAGE: A Graph Neural Network based Intrusion Detection System for IoT. *NOMS 2022*. → [arXiv:2103.16329](https://arxiv.org/abs/2103.16329)
+3. **Lo, W. W., Layeghy, S., Sarhan, M., Gallagher, M., & Portmann, M.** (2022). E-GraphSAGE: A Graph Neural Network based Intrusion Detection System for IoT. *NOMS 2022*. -> [arXiv:2103.16329](https://arxiv.org/abs/2103.16329)
 
 4. **Meng, Y., et al.** (2023). Encrypted Traffic Classification Using Graph Neural Networks. *IEEE TNSM*.
 
-5. **Sperotto, A., Schaffrath, G., Sadre, R., Morariu, C., Pras, A., & Stiller, B.** (2010). An Overview of IP Flow-Based Intrusion Detection. *IEEE Communications Surveys & Tutorials*, 12(3), 343–356. → Motivation for conversation-level edge construction.
+5. **Sperotto, A., Schaffrath, G., Sadre, R., Morariu, C., Pras, A., & Stiller, B.** (2010). An Overview of IP Flow-Based Intrusion Detection. *IEEE Communications Surveys & Tutorials*, 12(3), 343-356. -> Motivation for conversation-level edge construction.
 
 ---
 
 ## Author
 
-Academic project – AI/ML Cybersecurity  
+Academic project - AI/ML Cybersecurity  
 Dataset: CIC-IDS2017 (University of New Brunswick)
 
 ---
 
 *All code is reproducible with `seed=42`. No decryption or payload inspection is ever performed.*
+
+
 
