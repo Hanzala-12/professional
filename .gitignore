@@ -18,6 +18,12 @@ data/splits/
 
 # Model checkpoints
 results/models/*.pt
+results/models/*.joblib
+results/models/*.json
+results/runs/*.json
+results/plots/*.png
+results/*.txt
+results/*.csv
 
 # Jupyter
 .ipynb_checkpoints/
@@ -34,3 +40,8 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
