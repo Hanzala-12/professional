@@ -1,25 +1,9 @@
 """
-# UPGRADED v3 — reproducibility + ablation + significance
-train.py  –  Step 4: Training Pipeline
-───────────────────────────────────────
-Trains both TrafficGNN and BaselineMLP on the pre-built graph splits,
-with early stopping, LR scheduling, and class-imbalance weighting.
-
-Usage
------
-    python src/train.py               # trains both GNN and MLP
-    python src/train.py --model gnn   # GNN only
-    python src/train.py --model mlp   # MLP only
-
-Outputs
--------
-    results/best_model_gnn.pt
-    results/best_model_mlp.pt
-    results/plots/training_curves_gnn.png
-    results/plots/training_curves_mlp.png
-    results/train_history_gnn.joblib
-    results/train_history_mlp.joblib
+train.py
+Training pipeline for graph and tabular baselines with multi-seed metrics artifacts.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -28,61 +12,46 @@ import time
 from pathlib import Path
 
 import joblib
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import f1_score
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, f1_score
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader
-from tqdm import tqdm
 
-# Local imports
-import sys
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import (
+    ALL_MODEL_TYPES,
+    ARTIFACT_VERSION,
+    FEATURE_NAMES_PATH,
     MODELS_DIR,
     PLOTS_DIR,
     RESULTS_DIR,
     RUNS_DIR,
+    SKLEARN_MODEL_TYPES,
+    TORCH_MODEL_TYPES,
+    get_model_manifest_path,
     get_model_path,
+    get_run_metrics_path,
     get_split_paths,
 )
 from model import get_model
 
-# UPGRADED v3 — reproducibility + ablation + significance
-# ── Reproducibility ──────────────────────
-import os, random
 SEED = 42
-random.seed(SEED)
-os.environ['PYTHONHASHSEED'] = str(SEED)
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+NUM_CLASSES = 6
 
-import numpy as np
-np.random.seed(SEED)
+MAX_EPOCHS_DEFAULT = 60
+BATCH_SIZE = 1024
+LR = 1e-3
+WEIGHT_DECAY = 1e-4
+EARLY_STOPPING_PATIENCE = 8
+LR_PATIENCE = 4
+LR_FACTOR = 0.5
 
-import torch
-torch.manual_seed(SEED)
-torch.cuda.manual_seed_all(SEED)
-torch.backends.cudnn.deterministic = True
-torch.backends.cudnn.benchmark = False
-# ─────────────────────────────────────────
+CLASS_NAMES = ["BENIGN", "DoS/DDoS", "PortScan", "Bot", "WebAttack", "Infiltration"]
 
-# ── Reproducibility (v3 – full determinism) ──────────────────────────────────
-import os, random
-SEED = 42
-random.seed(SEED)
-os.environ['PYTHONHASHSEED'] = str(SEED)
-np.random.seed(SEED)
-torch.manual_seed(SEED)
-torch.cuda.manual_seed_all(SEED)
-torch.backends.cudnn.deterministic = True
-torch.backends.cudnn.benchmark = False
-# ─────────────────────────────────────────────────────────────────────────────
-
-# ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -90,365 +59,363 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ── Paths ──────────────────────────────────────────────────────────────────────
-SPLIT_PATHS = get_split_paths(window_size=30)
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-# ── Hyper-parameters ───────────────────────────────────────────────────────────
-MAX_EPOCHS    = 100
-BATCH_SIZE    = 512
-LR            = 1e-3
-WEIGHT_DECAY  = 1e-4
-ES_PATIENCE   = 10   # early-stopping patience
-LR_PATIENCE   = 5    # ReduceLROnPlateau patience
-LR_FACTOR     = 0.5
-NUM_CLASSES   = 6
-
-
-# ── Helpers ────────────────────────────────────────────────────────────────────
-
-def compute_class_weights(y: torch.Tensor, num_classes: int) -> torch.Tensor:
-    """Compute inverse-frequency class weights for NLLLoss.
-
-    Parameters
-    ----------
-    y           : LongTensor  Label vector.
-    num_classes : int
-
-    Returns
-    -------
-    torch.Tensor  Normalised weight vector of shape [num_classes].
-    """
-    counts  = torch.bincount(y, minlength=num_classes).float()
-    counts  = counts.clamp(min=1)          # avoid division by zero
-    weights = 1.0 / counts
-    weights = weights / weights.sum()      # normalise
-    return weights
-
-
-def make_dataloaders(train_data: Data, val_data: Data) -> tuple:
-    """Wrap PyG Data objects in DataLoaders.
-
-    Parameters
-    ----------
-    train_data : Data  Training graph.
-    val_data   : Data  Validation graph.
-
-    Returns
-    -------
-    (train_loader, val_loader)
-    """
-    train_loader = DataLoader([train_data], batch_size=BATCH_SIZE, shuffle=True)
-    val_loader   = DataLoader([val_data],   batch_size=BATCH_SIZE, shuffle=False)
-    return train_loader, val_loader
-
-
-def train_one_epoch(
-    model: nn.Module,
-    loader: DataLoader,
-    optimizer: torch.optim.Optimizer,
-    criterion: nn.Module,
-) -> float:
-    """Run one training epoch.
-
-    Parameters
-    ----------
-    model     : nn.Module
-    loader    : DataLoader
-    optimizer : Optimizer
-    criterion : loss function
-
-    Returns
-    -------
-    float  Mean training loss for the epoch.
-    """
-    model.train()
-    total_loss = 0.0
-    total_nodes = 0
-    for batch in loader:
-        batch = batch.to(DEVICE)
-        optimizer.zero_grad()
-        # UPGRADED v2: pass edge_weight (conversation-time weights) to model
-        ew   = getattr(batch, "edge_weight", None)
-        out  = model(batch.x, batch.edge_index, edge_weight=ew)
-        loss = criterion(out, batch.y)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
-        total_loss  += loss.item() * batch.num_nodes
-        total_nodes += batch.num_nodes
-    return total_loss / max(total_nodes, 1)
-
-
-@torch.no_grad()
-def evaluate(
-    model: nn.Module,
-    loader: DataLoader,
-    criterion: nn.Module,
-) -> tuple:
-    """Evaluate model on a data loader.
-
-    Parameters
-    ----------
-    model     : nn.Module
-    loader    : DataLoader
-    criterion : loss function
-
-    Returns
-    -------
-    (val_loss, accuracy, f1_macro)
-    """
-    model.eval()
-    total_loss, total_nodes = 0.0, 0
-    all_preds, all_labels   = [], []
-
-    for batch in loader:
-        batch = batch.to(DEVICE)
-        # UPGRADED v2: pass edge_weight to model for consistent evaluation
-        ew    = getattr(batch, "edge_weight", None)
-        out   = model(batch.x, batch.edge_index, edge_weight=ew)
-        loss  = criterion(out, batch.y)
-        preds = out.argmax(dim=1)
-        total_loss  += loss.item() * batch.num_nodes
-        total_nodes += batch.num_nodes
-        all_preds.append(preds.cpu())
-        all_labels.append(batch.y.cpu())
-
-    all_preds  = torch.cat(all_preds).numpy()
-    all_labels = torch.cat(all_labels).numpy()
-    acc        = (all_preds == all_labels).mean()
-    f1         = f1_score(all_labels, all_preds, average="macro", zero_division=0)
-    return total_loss / max(total_nodes, 1), float(acc), float(f1)
-
-
-def plot_curves(history: dict, model_type: str, save_path: Path) -> None:
-    """Plot and save training / validation loss and F1 curves.
-
-    Parameters
-    ----------
-    history    : dict  Keys: train_loss, val_loss, val_acc, val_f1.
-    model_type : str   'gnn' or 'mlp' (used in title).
-    save_path  : Path
-    """
-    epochs = range(1, len(history["train_loss"]) + 1)
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-    fig.suptitle(f"{model_type.upper()} Training Curves", fontsize=14, fontweight="bold")
-
-    # Loss
-    axes[0].plot(epochs, history["train_loss"], label="Train Loss", color="#4C72B0")
-    axes[0].plot(epochs, history["val_loss"],   label="Val Loss",   color="#DD8452")
-    axes[0].set_xlabel("Epoch")
-    axes[0].set_ylabel("NLL Loss")
-    axes[0].set_title("Loss")
-    axes[0].legend()
-    axes[0].grid(alpha=0.3)
-
-    # Accuracy + F1
-    axes[1].plot(epochs, history["val_acc"], label="Val Accuracy", color="#55A868")
-    axes[1].plot(epochs, history["val_f1"],  label="Val F1 (macro)", color="#C44E52")
-    axes[1].set_xlabel("Epoch")
-    axes[1].set_ylabel("Score")
-    axes[1].set_title("Validation Metrics")
-    axes[1].legend()
-    axes[1].grid(alpha=0.3)
-
-    plt.tight_layout()
-    fig.savefig(save_path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-    logger.info("Saved training curves → %s", save_path)
-
-
-# ── Training loop ──────────────────────────────────────────────────────────────
-
-def train_model(model_type: str, seed: int = SEED) -> dict:
-    """Full training loop for *model_type* ('gnn' or 'mlp').
-
-    Parameters
-    ----------
-    model_type : str  'gnn' or 'mlp'.
-    seed       : int  Random seed for this run (default SEED=42).
-
-    Returns
-    -------
-    dict  Training history with keys train_loss, val_loss, val_acc, val_f1.
-    """
-    logger.info("── Training %s (seed=%d) ──", model_type.upper(), seed)
-
-    # Override global seed for this run (UPGRADED v3)
-    random.seed(seed)
+def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
-    # Load splits
-    train_data = torch.load(SPLIT_PATHS["train"], weights_only=False)
-    val_data   = torch.load(SPLIT_PATHS["val"],   weights_only=False)
 
-    num_features = train_data.x.size(1)
-    logger.info(
-        "Train: %d nodes | Val: %d nodes | Features: %d",
-        train_data.num_nodes, val_data.num_nodes, num_features,
+def compute_class_weights(y: torch.Tensor, num_classes: int = NUM_CLASSES) -> torch.Tensor:
+    counts = torch.bincount(y, minlength=num_classes).float().clamp(min=1.0)
+    weights = 1.0 / counts
+    return weights / weights.sum()
+
+
+def binary_class_f1(y_true: np.ndarray, y_pred: np.ndarray, class_idx: int) -> float:
+    if class_idx not in np.unique(y_true):
+        return 0.0
+    return float(
+        f1_score(y_true == class_idx, y_pred == class_idx, average="binary", zero_division=0)
     )
 
-    # Class weights for imbalance
-    class_weights = compute_class_weights(train_data.y, NUM_CLASSES).to(DEVICE)
-    logger.info("Class weights: %s", class_weights.cpu().numpy().round(4))
 
-    # DataLoaders
-    train_loader, val_loader = make_dataloaders(train_data, val_data)
+def summarize_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    return {
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "overall_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
+        "bot_f1": binary_class_f1(y_true, y_pred, class_idx=3),
+        "infiltration_f1": binary_class_f1(y_true, y_pred, class_idx=5),
+    }
 
-    # Model, optimiser, loss, scheduler
-    model     = get_model(model_type, num_features, NUM_CLASSES).to(DEVICE)
-    optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+
+def load_splits(window_size: int, split_mode: str) -> tuple[Data, Data, Data]:
+    split_paths = get_split_paths(window_size=window_size, split_mode=split_mode)
+    train_data = torch.load(split_paths["train"], weights_only=False)
+    val_data = torch.load(split_paths["val"], weights_only=False)
+    test_data = torch.load(split_paths["test"], weights_only=False)
+    return train_data, val_data, test_data
+
+
+def _evaluate_torch_model(model: nn.Module, data: Data, criterion: nn.Module | None = None) -> tuple[float, np.ndarray]:
+    loader = DataLoader([data], batch_size=BATCH_SIZE, shuffle=False)
+    model.eval()
+    losses = []
+    preds = []
+    with torch.no_grad():
+        for batch in loader:
+            batch = batch.to(DEVICE)
+            logits = model(batch.x, batch.edge_index, edge_weight=getattr(batch, "edge_weight", None))
+            if criterion is not None:
+                losses.append(float(criterion(logits, batch.y).item()))
+            preds.append(logits.argmax(dim=1).cpu().numpy())
+    loss_value = float(np.mean(losses)) if losses else 0.0
+    pred = np.concatenate(preds, axis=0)
+    return loss_value, pred
+
+
+def _train_torch_model(
+    model_type: str,
+    train_data: Data,
+    val_data: Data,
+    seed: int,
+    max_epochs: int,
+) -> tuple[nn.Module, float, dict[str, list[float]], Path]:
+    set_seed(seed)
+    model = get_model(model_type=model_type, num_features=train_data.x.shape[1], num_classes=NUM_CLASSES).to(DEVICE)
+
+    class_weights = compute_class_weights(train_data.y).to(DEVICE)
     criterion = nn.NLLLoss(weight=class_weights)
-    scheduler = ReduceLROnPlateau(
-        optimizer, mode="min", patience=LR_PATIENCE, factor=LR_FACTOR
-    )
+    optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    scheduler = ReduceLROnPlateau(optimizer, mode="min", patience=LR_PATIENCE, factor=LR_FACTOR)
 
-    logger.info("Device: %s | Params: %d", DEVICE, sum(p.numel() for p in model.parameters()))
+    train_loader = DataLoader([train_data], batch_size=BATCH_SIZE, shuffle=True)
 
-    history = {"train_loss": [], "val_loss": [], "val_acc": [], "val_f1": []}
-    best_val_loss   = float("inf")
-    es_counter      = 0
-    # UPGRADED v3: seed-stamped checkpoint path
-    best_model_path = get_model_path(model_type=model_type, seed=seed)
+    best_val_loss = float("inf")
+    patience = 0
+    best_path = get_model_path(model_type=model_type, seed=seed)
 
-    t0 = time.time()
-    for epoch in range(1, MAX_EPOCHS + 1):
-        tr_loss = train_one_epoch(model, train_loader, optimizer, criterion)
-        vl_loss, vl_acc, vl_f1 = evaluate(model, val_loader, criterion)
-        scheduler.step(vl_loss)
+    history: dict[str, list[float]] = {
+        "train_loss": [],
+        "val_loss": [],
+        "val_f1": [],
+        "val_acc": [],
+    }
 
+    start = time.time()
+    for epoch in range(1, max_epochs + 1):
+        model.train()
+        train_losses: list[float] = []
+        for batch in train_loader:
+            batch = batch.to(DEVICE)
+            optimizer.zero_grad()
+            logits = model(batch.x, batch.edge_index, edge_weight=getattr(batch, "edge_weight", None))
+            loss = criterion(logits, batch.y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            train_losses.append(float(loss.item()))
+
+        val_loss, val_pred = _evaluate_torch_model(model, val_data, criterion=criterion)
+        val_true = val_data.y.cpu().numpy()
+        val_metrics = summarize_metrics(val_true, val_pred)
+
+        scheduler.step(val_loss)
+
+        tr_loss = float(np.mean(train_losses)) if train_losses else 0.0
         history["train_loss"].append(tr_loss)
-        history["val_loss"].append(vl_loss)
-        history["val_acc"].append(vl_acc)
-        history["val_f1"].append(vl_f1)
+        history["val_loss"].append(val_loss)
+        history["val_f1"].append(val_metrics["overall_f1"])
+        history["val_acc"].append(val_metrics["accuracy"])
 
         logger.info(
-            "Ep %03d | tr_loss=%.4f  vl_loss=%.4f  "
-            "vl_acc=%.4f  vl_f1=%.4f",
-            epoch, tr_loss, vl_loss, vl_acc, vl_f1,
+            "[%s][seed=%d] epoch=%d train_loss=%.4f val_loss=%.4f val_f1=%.4f",
+            model_type,
+            seed,
+            epoch,
+            tr_loss,
+            val_loss,
+            val_metrics["overall_f1"],
         )
 
-        # Save best model
-        if vl_loss < best_val_loss:
-            best_val_loss = vl_loss
-            es_counter    = 0
-            torch.save(model.state_dict(), best_model_path)
-            logger.info("  ✓ New best model saved (val_loss=%.4f)", vl_loss)
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            patience = 0
+            torch.save(model.state_dict(), best_path)
         else:
-            es_counter += 1
-            if es_counter >= ES_PATIENCE:
-                logger.info("Early stopping triggered at epoch %d.", epoch)
+            patience += 1
+            if patience >= EARLY_STOPPING_PATIENCE:
+                logger.info("[%s][seed=%d] early stopping at epoch %d", model_type, seed, epoch)
                 break
 
-    elapsed = time.time() - t0
-    logger.info("Training complete in %.1f s | Best val_loss=%.4f", elapsed, best_val_loss)
+    elapsed = float(time.time() - start)
+    model.load_state_dict(torch.load(best_path, map_location=DEVICE, weights_only=True))
+    return model, elapsed, history, best_path
 
-    # Plot curves
-    plot_curves(history, model_type, PLOTS_DIR / f"training_curves_{model_type}_seed{seed}.png")
 
-    # Save history
-    hist_path = RESULTS_DIR / f"train_history_{model_type}_seed{seed}.joblib"
-    joblib.dump(history, hist_path)
-    logger.info("History saved → %s", hist_path)
+def _build_tree_model(model_type: str, seed: int):
+    if model_type == "rf":
+        return RandomForestClassifier(
+            n_estimators=300,
+            random_state=seed,
+            class_weight="balanced",
+            n_jobs=-1,
+        )
 
-    # UPGRADED v3: save per-run JSON metrics for significance testing
-    best_f1 = max(history["val_f1"]) if history["val_f1"] else 0.0
-    run_metrics = {
-        "model":                   model_type,
-        "seed":                    seed,
-        "overall_f1":              round(best_f1, 6),
-        "bot_f1":                  None,     # filled by evaluate.py
-        "infiltration_f1":         None,     # filled by evaluate.py
-        "accuracy":                round(max(history["val_acc"]), 6) if history["val_acc"] else None,
-        "training_time_seconds":   round(elapsed, 2),
+    if model_type == "xgboost":
+        try:
+            from xgboost import XGBClassifier
+        except ImportError as exc:
+            raise RuntimeError("xgboost is required for model_type=xgboost") from exc
+        return XGBClassifier(
+            n_estimators=400,
+            max_depth=8,
+            learning_rate=0.05,
+            subsample=0.9,
+            colsample_bytree=0.9,
+            random_state=seed,
+            objective="multi:softprob",
+            num_class=NUM_CLASSES,
+            n_jobs=4,
+            eval_metric="mlogloss",
+        )
+
+    if model_type == "lightgbm":
+        try:
+            from lightgbm import LGBMClassifier
+        except ImportError as exc:
+            raise RuntimeError("lightgbm is required for model_type=lightgbm") from exc
+        return LGBMClassifier(
+            n_estimators=500,
+            learning_rate=0.05,
+            num_leaves=63,
+            random_state=seed,
+            objective="multiclass",
+            n_jobs=4,
+        )
+
+    raise ValueError(f"Unsupported tree model_type '{model_type}'")
+
+
+def _save_model_manifest(
+    model_type: str,
+    seed: int,
+    num_features: int,
+    split_mode: str,
+    window_size: int,
+    model_path: Path,
+) -> None:
+    manifest = {
+        "artifact_version": ARTIFACT_VERSION,
+        "model_type": model_type,
+        "seed": seed,
+        "num_features": num_features,
+        "class_names": CLASS_NAMES,
+        "split_mode": split_mode,
+        "window_size": window_size,
+        "model_path": str(model_path),
+        "feature_names_path": str(FEATURE_NAMES_PATH),
     }
-    run_path = RUNS_DIR / f"{model_type}_seed{seed}_metrics.json"
-    with open(run_path, "w", encoding="utf-8") as fh:
-        json.dump(run_metrics, fh, indent=2)
-    logger.info("Run metrics saved → %s", run_path)
-
-    return history
+    manifest_path = get_model_manifest_path(model_type=model_type, seed=seed)
+    with open(manifest_path, "w", encoding="utf-8") as file_obj:
+        json.dump(manifest, file_obj, indent=2)
 
 
-# ── Entry point ─────────────────────────────────────────────────────────────────────────────
+def train_one_model(
+    model_type: str,
+    seed: int,
+    split_mode: str,
+    window_size: int,
+    max_epochs: int = MAX_EPOCHS_DEFAULT,
+) -> dict:
+    """Train one model and persist run metrics for significance analysis."""
+    train_data, val_data, test_data = load_splits(window_size=window_size, split_mode=split_mode)
+    num_features = int(train_data.x.shape[1])
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train GNN / MLP on traffic graph.")
-    # Legacy --model flag kept for backward compat
-    parser.add_argument(
-        "--model",
-        choices=["gnn", "mlp", "both"],
-        default="both",
-        help="Which model to train (default: both). Use --model_type for single-model runs.",
+    logger.info(
+        "Training model=%s seed=%d split_mode=%s window=%d",
+        model_type,
+        seed,
+        split_mode,
+        window_size,
     )
-    # UPGRADED v3: individual model + seed flags
+
+    if model_type in TORCH_MODEL_TYPES:
+        model, train_seconds, history, model_path = _train_torch_model(
+            model_type=model_type,
+            train_data=train_data,
+            val_data=val_data,
+            seed=seed,
+            max_epochs=max_epochs,
+        )
+        _, preds = _evaluate_torch_model(model, test_data, criterion=None)
+
+        hist_path = RESULTS_DIR / f"train_history_{model_type}_seed{seed}_{split_mode}_w{window_size}.joblib"
+        joblib.dump(history, hist_path)
+
+    elif model_type in SKLEARN_MODEL_TYPES:
+        set_seed(seed)
+        model = _build_tree_model(model_type=model_type, seed=seed)
+
+        x_train = train_data.x.cpu().numpy()
+        y_train = train_data.y.cpu().numpy()
+        x_test = test_data.x.cpu().numpy()
+
+        start = time.time()
+        model.fit(x_train, y_train)
+        train_seconds = float(time.time() - start)
+        preds = model.predict(x_test)
+
+        model_path = get_model_path(model_type=model_type, seed=seed)
+        joblib.dump(model, model_path)
+
+    else:
+        raise ValueError(f"Unsupported model_type '{model_type}'")
+
+    y_test = test_data.y.cpu().numpy()
+    metrics = summarize_metrics(y_test, preds)
+    run_metrics = {
+        "artifact_version": ARTIFACT_VERSION,
+        "model": model_type,
+        "seed": seed,
+        "split_mode": split_mode,
+        "window_size": window_size,
+        "overall_f1": round(metrics["overall_f1"], 6),
+        "bot_f1": round(metrics["bot_f1"], 6),
+        "infiltration_f1": round(metrics["infiltration_f1"], 6),
+        "accuracy": round(metrics["accuracy"], 6),
+        "training_time_seconds": round(train_seconds, 3),
+    }
+
+    run_path = get_run_metrics_path(
+        model_type=model_type,
+        seed=seed,
+        split_mode=split_mode,
+        window_size=window_size,
+    )
+    with open(run_path, "w", encoding="utf-8") as file_obj:
+        json.dump(run_metrics, file_obj, indent=2)
+
+    _save_model_manifest(
+        model_type=model_type,
+        seed=seed,
+        num_features=num_features,
+        split_mode=split_mode,
+        window_size=window_size,
+        model_path=model_path,
+    )
+
+    logger.info("Saved model artifact -> %s", model_path)
+    logger.info("Saved run metrics   -> %s", run_path)
+    return run_metrics
+
+
+def parse_seeds(seed: int, seeds_arg: str | None) -> list[int]:
+    if not seeds_arg:
+        return [seed]
+    parsed: list[int] = []
+    for raw in seeds_arg.split(","):
+        raw = raw.strip()
+        if raw:
+            parsed.append(int(raw))
+    return parsed or [seed]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train models for encrypted traffic classification")
     parser.add_argument(
         "--model_type",
-        choices=["gnn", "mlp", "rf"],
+        type=str,
+        default="gnn",
+        choices=["all", *ALL_MODEL_TYPES],
+        help="Model to train. Use 'all' for the full baseline set.",
+    )
+    parser.add_argument("--seed", type=int, default=SEED, help="Single seed value")
+    parser.add_argument(
+        "--seeds",
+        type=str,
         default=None,
-        help="Train a single model type. Overrides --model when set.",
+        help="Comma-separated seed list (example: 42,43,44,45,46)",
     )
     parser.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed for this training run (default: 42).",
+        "--split_mode",
+        type=str,
+        default="random",
+        choices=["random", "time", "host"],
+        help="Evaluation split strategy",
     )
+    parser.add_argument("--window_size", type=int, default=30, help="Graph edge window in seconds")
+    parser.add_argument("--max_epochs", type=int, default=MAX_EPOCHS_DEFAULT, help="Max epochs for torch models")
     args = parser.parse_args()
 
-    run_seed = args.seed
+    model_types = list(ALL_MODEL_TYPES) if args.model_type == "all" else [args.model_type]
+    seeds = parse_seeds(args.seed, args.seeds)
 
-    # Determine which models to run
-    if args.model_type is not None:
-        # Single-model mode (used by run_all_seeds.sh)
-        models_to_run = [args.model_type]
-    elif args.model == "both":
-        models_to_run = ["gnn", "mlp"]
+    all_runs: list[dict] = []
+    for model_type in model_types:
+        for seed in seeds:
+            try:
+                all_runs.append(
+                    train_one_model(
+                        model_type=model_type,
+                        seed=seed,
+                        split_mode=args.split_mode,
+                        window_size=args.window_size,
+                        max_epochs=args.max_epochs,
+                    )
+                )
+            except RuntimeError as exc:
+                logger.warning("Skipping model=%s seed=%d: %s", model_type, seed, exc)
+                if args.model_type != "all":
+                    raise
+
+    if all_runs:
+        logger.info("Training complete. %d run artifact(s) written.", len(all_runs))
     else:
-        models_to_run = [args.model]
+        logger.warning("No runs completed.")
 
-    for mt in models_to_run:
-        if mt == "rf":
-            # Random Forest trained in evaluate.py's generate_comparison_narrative;
-            # here we just create a placeholder JSON so run_all_seeds.sh succeeds.
-            from sklearn.ensemble import RandomForestClassifier
-            import joblib as _jl
 
-            train_data = torch.load(SPLIT_PATHS["train"], weights_only=False)
-            test_data  = torch.load(SPLIT_PATHS["test"],  weights_only=False)
-            random.seed(run_seed); np.random.seed(run_seed)
-            rf = RandomForestClassifier(n_estimators=100, random_state=run_seed,
-                                        n_jobs=-1, class_weight="balanced")
-            t0_rf = time.time()
-            rf.fit(train_data.x.numpy(), train_data.y.numpy())
-            elapsed_rf = time.time() - t0_rf
-            rf_preds = rf.predict(test_data.x.numpy())
-            from sklearn.metrics import f1_score as _f1
-            run_metrics_rf = {
-                "model":                  "rf",
-                "seed":                   run_seed,
-                "overall_f1":             round(float(_f1(test_data.y.numpy(), rf_preds,
-                                                          average="macro", zero_division=0)), 6),
-                "bot_f1":                 round(float(_f1(test_data.y.numpy() == 3,
-                                                          rf_preds == 3, average="binary",
-                                                          zero_division=0)), 6),
-                "infiltration_f1":        round(float(_f1(test_data.y.numpy() == 5,
-                                                          rf_preds == 5, average="binary",
-                                                          zero_division=0)), 6),
-                "accuracy":               round(float((rf_preds == test_data.y.numpy()).mean()), 6),
-                "training_time_seconds":  round(elapsed_rf, 2),
-            }
-            RUNS_DIR.mkdir(parents=True, exist_ok=True)
-            rf_path = RUNS_DIR / f"rf_seed{run_seed}_metrics.json"
-            with open(rf_path, "w", encoding="utf-8") as fh:
-                json.dump(run_metrics_rf, fh, indent=2)
-            MODELS_DIR.mkdir(parents=True, exist_ok=True)
-            _jl.dump(rf, MODELS_DIR / f"best_model_rf_seed{run_seed}.joblib")
-            logger.info("RF metrics saved → %s", rf_path)
-        else:
-            train_model(mt, seed=run_seed)
-
-    logger.info("✅  Training complete (seed=%d).", run_seed)
+if __name__ == "__main__":
+    main()
