@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from config import (
+    CLASS_NAMES,
     FEATURE_NAMES_PATH,
     SCALER_PATH,
     SKLEARN_MODEL_TYPES,
@@ -34,7 +35,6 @@ from inference_contract import (
 from model import get_model
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-CLASS_NAMES = ["BENIGN", "DoS/DDoS", "PortScan", "Bot", "WebAttack", "Infiltration"]
 
 logging.basicConfig(
     level=logging.INFO,

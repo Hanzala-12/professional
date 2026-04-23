@@ -236,13 +236,14 @@ def plot_tsne_embeddings(
     coords = TSNE(n_components=2, random_state=SEED, perplexity=30, max_iter=1000).fit_transform(embeddings)
 
     labels_np = sub_data.y.cpu().numpy()
-    colors = ["#2ecc71", "#e74c3c", "#3498db", "#f39c12", "#9b59b6"]
+    # Use a dynamic colormap to handle any number of classes
+    cmap = plt.cm.get_cmap("tab10", len(CLASS_NAMES))
 
     fig, ax = plt.subplots(figsize=(10, 8))
-    for idx, (name, color) in enumerate(zip(CLASS_NAMES, colors)):
+    for idx, name in enumerate(CLASS_NAMES):
         mask = labels_np == idx
         if np.any(mask):
-            ax.scatter(coords[mask, 0], coords[mask, 1], c=color, label=name, alpha=0.65, s=20)
+            ax.scatter(coords[mask, 0], coords[mask, 1], color=cmap(idx), label=name, alpha=0.65, s=20)
 
     ax.set_title(f"t-SNE of node embeddings (n={n})")
     ax.legend(bbox_to_anchor=(1.05, 1), loc="upper left")

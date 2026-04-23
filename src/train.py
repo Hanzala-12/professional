@@ -93,11 +93,15 @@ def binary_class_f1(y_true: np.ndarray, y_pred: np.ndarray, class_idx: int) -> f
 
 
 def summarize_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    # Robustly find indices for specific classes from CLASS_NAMES
+    bot_idx = next((i for i, name in enumerate(CLASS_NAMES) if "bot" in name.lower()), 3)
+    web_idx = next((i for i, name in enumerate(CLASS_NAMES) if "web" in name.lower()), 4)
+
     return {
         "accuracy": float(accuracy_score(y_true, y_pred)),
         "overall_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
-        "bot_f1": binary_class_f1(y_true, y_pred, class_idx=3),
-        "webattack_f1": binary_class_f1(y_true, y_pred, class_idx=4),
+        "bot_f1": binary_class_f1(y_true, y_pred, class_idx=bot_idx),
+        "webattack_f1": binary_class_f1(y_true, y_pred, class_idx=web_idx),
     }
 
 

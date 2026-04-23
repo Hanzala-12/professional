@@ -26,10 +26,12 @@ from torch_geometric.data import Data
 
 from config import (
     ABLATION_PATH,
+    CLASS_NAMES,
     CLEAN_FLOWS_PATH,
     ENCODER_PATH,
     FEATURE_NAMES_PATH,
     FLOW_METADATA_PATH,
+    NUM_CLASSES,
     PLOTS_DIR,
     RAW_DATA_DIR,
     get_split_paths,
@@ -40,14 +42,6 @@ SAMPLES_PER_CLASS = 10_000
 MAX_TOTAL_FLOWS = 60_000
 WINDOW_SECONDS = 30
 MAX_EDGES_PER_NODE = 20
-
-CLASS_NAMES = {
-    0: "BENIGN",
-    1: "DoS/DDoS",
-    2: "PortScan",
-    3: "Bot",
-    4: "WebAttack",
-}
 
 logging.basicConfig(
     level=logging.INFO,

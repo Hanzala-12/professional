@@ -1,10 +1,30 @@
-Quick run instructions for Kaggle
+# Running the Notebook — Local or Kaggle
+
+This notebook is **environment-aware**: it auto-detects whether it's running on Kaggle or locally, and adjusts paths automatically.
+
+## Quick Start (Local)
+
+```bash
+# 1. Install dependencies
+pip install -r requirements.lock.txt
+
+# 2. Download CIC-IDS2017 dataset to data/raw/MachineLearningCVE/
+
+# 3. Launch notebook
+jupyter notebook notebooks/kaggle/encrypted_traffic_gnn_kaggle_experiments.ipynb
+```
+
+The notebook will detect your local environment and use `Path.cwd()` as the working directory.
+
+---
+
+## Quick Start (Kaggle)
 
 Prereqs:
 - Enable GPU in the Kaggle Notebook settings (T4 is fine).
-- This notebook expects the repository files to be present in `/kaggle/working` (the default when you upload the repo as a dataset or use "Add data" -> GitHub repo). The Project Setup cell will use `/kaggle/working/src/` by default and fall back to a legacy input path if provided.
+- Upload this repository as a dataset or use "Add data" -> GitHub repo.
 
-Steps (quick smoke run):
+Steps:
 1) Install deps (run in a notebook cell):
 
 ```bash
@@ -19,22 +39,44 @@ data_path = kagglehub.dataset_download("mdalamintalukder/cicids2017")
 print(data_path)
 ```
 
-3) Run Project Setup cell (it will ensure `/kaggle/working/data/...` directories exist and expose the repository `src/` on `PYTHONPATH`).
+3) Run the notebook cells sequentially. The notebook auto-detects `/kaggle/working` and sets up paths correctly.
 
-4) Quick build + tiny train + evaluate (run in cells or as shell commands):
+---
+
+## Notebook Workflow
+
+The notebook runs the full pipeline interactively:
+
+1. **Environment Setup** — GPU check, dependency installation
+2. **Data Acquisition** — Auto-detects local data or downloads from Kaggle
+3. **Project Setup** — PYTHONPATH, output directories
+4. **Preprocessing** — CSV loading, label encoding, feature scaling
+5. **Graph Construction** — Time-based split, k-NN edges, SMOTE on train only
+6. **Smoke Test** — Single GNN train + evaluate to validate pipeline
+7. **k-NN Ablation** — Baseline comparison against GNN
+8. **Full Experiments** — All 7 models × 5 seeds via `src/run_experiments.py`
+9. **Significance Report** — Welch t-tests, 95% CIs
+10. **Window Size Ablation** — Edge window sensitivity analysis
+
+---
+
+## Important Notes
+
+- **The notebook uses existing `src/` files directly** — it does not copy or overwrite them.
+- **Use `--max_epochs 5`** for quick smoke runs; remove or increase for full experiments.
+- **Verify the encoder** at `data/processed/label_encoder.joblib` exists and contains `class_names`.
+- If `torch-geometric` installation fails due to CUDA mismatch, use PyTorch + PyG wheels matching your CUDA runtime.
+
+## Full Runs
 
 ```bash
-PYTHONPATH=/kaggle/working python src/graph_builder.py --window_size 30 --split_mode time --skip_ablation
-PYTHONPATH=/kaggle/working python src/train.py --model_type gnn --seed 42 --split_mode time --window_size 30 --max_epochs 5
-PYTHONPATH=/kaggle/working python src/evaluate.py --model_type gnn --seed 42 --split_mode time --window_size 30 --tsne_samples 200
+# Via the notebook: run Cell 8 (Full Experiment)
+# Or from command line:
+python src/run_experiments.py \
+  --models gnn,mlp,rf,xgboost,lightgbm,cnn1d,tabtransformer \
+  --seeds 42,43,44,45,46 \
+  --split_mode time \
+  --window_size 30
 ```
 
-Notes / checks before running full experiments:
-- Verify the encoder at `/kaggle/working/data/processed/label_encoder.joblib` exists and contains `class_names`. If it contains 6 classes (includes Infiltration), decide whether to drop that class or update `config.NUM_CLASSES` consistently. The code prefers the encoder when present.
-- Use `--max_epochs 5` for quick smoke runs; remove or increase for full experiments.
-- If `torch-geometric` installation fails due to CUDA mismatch, use Kaggle's curated PyTorch + PyG wheel instructions matching the kernel CUDA runtime.
-
-Full runs:
-- Use `src/run_experiments.py` (created by the notebook) to launch all models and seeds. Estimate: ~2–3 hours on a T4 for all models x 5 seeds.
-
-If you want, I can also add a short CI-style smoke script that runs the quick commands above and asserts presence of `/kaggle/working/data/processed/label_encoder.joblib` and the split files. Let me know.
+Runtime estimate: ~2–3 hours on a T4 GPU for all models × 5 seeds.

@@ -45,3 +45,6 @@ Thumbs.db
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Temporary notebook fix scripts
+fix_notebook*.py

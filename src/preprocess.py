@@ -137,7 +137,11 @@ def load_csvs(raw_dir: Path, sample_frac: float = 1.0) -> pd.DataFrame:
     """
     csv_files = sorted(raw_dir.glob("*.csv"))
     if not csv_files:
-        logger.error("No CSV files found in %s. Add CIC-IDS2017 CSVs there.", raw_dir)
+        # Try one level deeper (MachineLearningCVE subdirectory often found in CIC-IDS2017)
+        csv_files = sorted(raw_dir.glob("*/*.csv"))
+    
+    if not csv_files:
+        logger.error("No CSV files found in %s or subdirectories. Add CIC-IDS2017 CSVs there.", raw_dir)
         sys.exit(1)
 
     frames = []
@@ -177,7 +181,7 @@ def drop_id_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def encode_labels(df: pd.DataFrame) -> pd.DataFrame:
-    """Map raw label strings to integer class IDs; drop unmapped rows."""
+    """Map raw label strings to integer class IDs; drop unmapped rows and Infiltration."""
     if "Label" not in df.columns:
         logger.error("'Label' column not found. Check dataset format.")
         sys.exit(1)
@@ -191,6 +195,13 @@ def encode_labels(df: pd.DataFrame) -> pd.DataFrame:
 
     df = df.dropna(subset=["label"]).copy()
     df.loc[:, "label"] = df["label"].astype(int)
+
+    # EXCLUDE INFILTRATION (Class 5, n=36)
+    infil_mask = df["label"] == 5
+    if infil_mask.any():
+        logger.info("Dropping %d rows of 'Infiltration' (insufficient for evaluation)", infil_mask.sum())
+        df = df[~infil_mask].copy()
+
     dist = df["label"].value_counts().rename(CLASS_NAMES).sort_index()
     logger.info(
         "Labels encoded: %d → %d rows\nClass distribution:\n%s",

@@ -106,6 +106,35 @@ venv\Scripts\activate           # Windows
 pip install -r requirements.lock.txt
 ```
 
+### Dataset
+
+The project uses the **CIC-IDS2017** dataset. You need to download it and place the CSV files in the correct location.
+
+**Option 1: Download from Kaggle**
+```python
+import kagglehub
+data_path = kagglehub.dataset_download("mdalamintalukder/cicids2017")
+# The data will be downloaded to your cache directory
+# Move contents to: data/raw/MachineLearningCVE/
+```
+
+**Option 2: Manual download**
+1. Download CIC-IDS2017 from the original source or Kaggle
+2. Extract the CSV files to: `data/raw/MachineLearningCVE/`
+
+Expected structure:
+```
+data/raw/MachineLearningCVE/
+  ├── Monday-WorkingHours.pcap_ISCX.csv
+  ├── Tuesday-WorkingHours.pcap_ISCX.csv
+  ├── Wednesday-workingHours.pcap_ISCX.csv
+  ├── Thursday-WorkingHours-Morning-WebAttacks.pcap_ISCX.csv
+  ├── Thursday-WorkingHours-Afternoon-Infiltration.pcap_ISCX.csv
+  ├── Friday-WorkingHours-Morning.pcap_ISCX.csv
+  ├── Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv
+  └── Friday-WorkingHours.pcap_ISCX.csv
+```
+
 ### One-Command Reproduce
 
 ```bash
@@ -122,6 +151,35 @@ The reproduce script:
 2. Builds leakage-safe graph splits using `time` holdout + k-NN edges
 3. Trains all baselines across 5 seeds
 4. Evaluates checkpoints and generates significance report + confidence intervals
+
+---
+
+## Jupyter Notebook (Interactive)
+
+For step-by-step experimentation with visual feedback, use the provided notebook:
+
+```bash
+jupyter notebook notebooks/kaggle/encrypted_traffic_gnn_kaggle_experiments.ipynb
+```
+
+The notebook is **environment-aware** and works both **locally** and on **Kaggle**:
+- Auto-detects Kaggle (`/kaggle/working`) or uses current working directory locally
+- Runs preprocessing → graph construction → training → evaluation interactively
+- Includes smoke tests, ablation studies, and significance testing
+
+**Notebook workflow:**
+1. **Environment Setup** — GPU check, dependency installation
+2. **Data Acquisition** — Local data or Kaggle download via `kagglehub`
+3. **Project Setup** — PYTHONPATH, output directories
+4. **Preprocessing** — CSV loading, label encoding, feature scaling
+5. **Graph Construction** — Time-based split, k-NN edges, SMOTE on train only
+6. **Smoke Test** — Single GNN train + evaluate to validate pipeline
+7. **k-NN Ablation** — Baseline comparison against GNN
+8. **Full Experiments** — All 7 models × 5 seeds via `src/run_experiments.py`
+9. **Significance Report** — Welch t-tests, 95% CIs
+10. **Window Size Ablation** — Edge window sensitivity analysis
+
+> **Note:** The notebook uses the existing `src/` source files directly — it does not copy or overwrite them.
 
 ---
 
