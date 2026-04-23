@@ -32,6 +32,13 @@ import torch.nn.functional as F
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import (
+    FEATURE_NAMES_PATH,
+    SCALER_PATH,
+    get_default_model_path,
+    get_model_path,
+    get_split_paths,
+)
 from model import get_model
 
 # UPGRADED v3 — reproducibility + ablation + significance
@@ -59,12 +66,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ── Paths ──────────────────────────────────────────────────────────────────────
-BASE_DIR    = Path(__file__).resolve().parent.parent
-PROC_DIR    = BASE_DIR / "data" / "processed"
-SPLITS_DIR  = BASE_DIR / "data" / "splits"
-RESULTS_DIR = BASE_DIR / "results"
-
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 CLASS_NAMES = {
@@ -91,16 +92,21 @@ def load_model(model_type: str = "gnn", num_features: int = 54) -> torch.nn.Modu
     -------
     nn.Module  Model in eval mode on the appropriate device.
     """
-    ckpt = RESULTS_DIR / f"best_model_{model_type}.pt"
-    if not ckpt.exists():
+    model_path = (
+        get_default_model_path()
+        if model_type == "gnn"
+        else get_model_path(model_type=model_type, seed=42)
+    )
+    if not model_path.exists():
         raise FileNotFoundError(
-            f"Checkpoint not found: {ckpt}. Run train.py first."
+            f"Model not found at {model_path}. "
+            f"Run train.py first with --model_type {model_type} --seed 42"
         )
     model = get_model(model_type, num_features, num_classes=6)
-    model.load_state_dict(torch.load(ckpt, map_location=DEVICE, weights_only=True))
+    model.load_state_dict(torch.load(model_path, map_location=DEVICE, weights_only=True))
     model.to(DEVICE)
     model.eval()
-    logger.info("Loaded %s checkpoint from %s", model_type.upper(), ckpt)
+    logger.info("Loaded %s checkpoint from %s", model_type.upper(), model_path)
     return model
 
 
@@ -223,13 +229,14 @@ def main() -> None:
     args = parser.parse_args()
 
     # Load artefacts
-    feature_names = joblib.load(PROC_DIR / "feature_names.joblib")
-    scaler        = joblib.load(PROC_DIR / "scaler.joblib")
+    feature_names = joblib.load(FEATURE_NAMES_PATH)
+    scaler        = joblib.load(SCALER_PATH)
     model         = load_model(args.model, num_features=len(feature_names))
+    split_paths = get_split_paths(window_size=30)
 
     if args.demo:
         # Pull a random sample from the test split
-        test_data  = torch.load(SPLITS_DIR / "test.pt", weights_only=False)
+        test_data  = torch.load(split_paths["test"], weights_only=False)
         idx        = int(torch.randint(0, test_data.x.size(0), (1,)).item())
         x_raw      = test_data.x[idx].unsqueeze(0)
         true_label = int(test_data.y[idx].item())

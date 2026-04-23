@@ -43,6 +43,14 @@ from tqdm import tqdm
 # Local imports
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import (
+    MODELS_DIR,
+    PLOTS_DIR,
+    RESULTS_DIR,
+    RUNS_DIR,
+    get_model_path,
+    get_split_paths,
+)
 from model import get_model
 
 # UPGRADED v3 — reproducibility + ablation + significance
@@ -83,16 +91,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-BASE_DIR    = Path(__file__).resolve().parent.parent
-SPLITS_DIR  = BASE_DIR / "data" / "splits"
-RESULTS_DIR = BASE_DIR / "results"
-PLOTS_DIR   = RESULTS_DIR / "plots"
-MODELS_DIR  = RESULTS_DIR / "models"   # UPGRADED v3: seed-stamped checkpoints
-RUNS_DIR    = RESULTS_DIR / "runs"     # UPGRADED v3: per-run JSON metrics
-RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-PLOTS_DIR.mkdir(parents=True, exist_ok=True)
-MODELS_DIR.mkdir(parents=True, exist_ok=True)
-RUNS_DIR.mkdir(parents=True, exist_ok=True)
+SPLIT_PATHS = get_split_paths(window_size=30)
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -283,8 +282,8 @@ def train_model(model_type: str, seed: int = SEED) -> dict:
     torch.cuda.manual_seed_all(seed)
 
     # Load splits
-    train_data = torch.load(SPLITS_DIR / "train.pt", weights_only=False)
-    val_data   = torch.load(SPLITS_DIR / "val.pt",   weights_only=False)
+    train_data = torch.load(SPLIT_PATHS["train"], weights_only=False)
+    val_data   = torch.load(SPLIT_PATHS["val"],   weights_only=False)
 
     num_features = train_data.x.size(1)
     logger.info(
@@ -313,7 +312,7 @@ def train_model(model_type: str, seed: int = SEED) -> dict:
     best_val_loss   = float("inf")
     es_counter      = 0
     # UPGRADED v3: seed-stamped checkpoint path
-    best_model_path = MODELS_DIR / f"best_model_{model_type}_seed{seed}.pt"
+    best_model_path = get_model_path(model_type=model_type, seed=seed)
 
     t0 = time.time()
     for epoch in range(1, MAX_EPOCHS + 1):
@@ -418,8 +417,8 @@ if __name__ == "__main__":
             from sklearn.ensemble import RandomForestClassifier
             import joblib as _jl
 
-            train_data = torch.load(SPLITS_DIR / "train.pt", weights_only=False)
-            test_data  = torch.load(SPLITS_DIR / "test.pt",  weights_only=False)
+            train_data = torch.load(SPLIT_PATHS["train"], weights_only=False)
+            test_data  = torch.load(SPLIT_PATHS["test"],  weights_only=False)
             random.seed(run_seed); np.random.seed(run_seed)
             rf = RandomForestClassifier(n_estimators=100, random_state=run_seed,
                                         n_jobs=-1, class_weight="balanced")

@@ -49,6 +49,18 @@ from torch_geometric.data import Data
 from torch_geometric.utils import subgraph
 from tqdm import tqdm
 
+from config import (
+    ABLATION_PATH,
+    CLEAN_FLOWS_PATH,
+    ENCODER_PATH,
+    FEATURE_NAMES_PATH,
+    FLOW_METADATA_PATH,
+    PLOTS_DIR,
+    RAW_DATA_DIR,
+    ROOT,
+    get_split_paths,
+)
+
 # UPGRADED v3 — reproducibility + ablation + significance
 # ── Reproducibility ──────────────────────
 import os, random
@@ -87,13 +99,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-BASE_DIR   = Path(__file__).resolve().parent.parent
-RAW_DIR    = BASE_DIR / "data" / "raw"
-PROC_DIR   = BASE_DIR / "data" / "processed"
-SPLITS_DIR = BASE_DIR / "data" / "splits"
-PLOTS_DIR  = BASE_DIR / "results" / "plots"
-SPLITS_DIR.mkdir(parents=True, exist_ok=True)
-PLOTS_DIR.mkdir(parents=True, exist_ok=True)
+BASE_DIR = ROOT
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 SAMPLES_PER_CLASS   = 10_000   # max flows sampled per class
@@ -102,7 +108,6 @@ WINDOW_SECONDS      = 30       # default sliding window; overridden by --window_
 MAX_EDGES_PER_NODE  = 20       # cap on edges per node – avoids hub domination
 TRAIN_FRAC          = 0.60
 VAL_FRAC            = 0.20
-# test = remaining 0.20
 
 CLASS_NAMES = {
     0: "BENIGN", 1: "DoS/DDoS", 2: "PortScan",
@@ -131,7 +136,7 @@ def load_flow_metadata(raw_dir: Path) -> pd.DataFrame:
     pd.DataFrame  Columns: [src_ip, dst_ip, timestamp, label]
                   Row-aligned with data/processed/clean_flows.csv.
     """
-    enc       = joblib.load(PROC_DIR / "label_encoder.joblib")
+    enc       = joblib.load(ENCODER_PATH)
     label_map = enc["label_map"]
 
     csv_files = sorted(raw_dir.glob("*.csv"))
@@ -379,6 +384,118 @@ def apply_smote(x: np.ndarray, y: np.ndarray) -> tuple:
         return x, y
 
 
+def build_pyg_graph(
+    features: np.ndarray,
+    labels: np.ndarray,
+    metadata: pd.DataFrame,
+    window_size: int = WINDOW_SECONDS,
+) -> Data:
+    """Build a split-specific PyG graph from features, labels, and metadata.
+
+    Edges are built only from rows available in metadata. If SMOTE introduces
+    synthetic rows, those rows receive self-loops only (no conversation edges).
+    """
+    x = torch.tensor(np.asarray(features), dtype=torch.float)
+    y = torch.tensor(np.asarray(labels), dtype=torch.long)
+    n_nodes = x.size(0)
+
+    if metadata is None:
+        metadata = pd.DataFrame(columns=["src_ip", "dst_ip", "timestamp"])
+    metadata = metadata.reset_index(drop=True)
+    n_meta = min(len(metadata), n_nodes)
+    meta = metadata.iloc[:n_meta].copy()
+
+    raw_sources, raw_targets, raw_weights = [], [], []
+    if n_meta > 1:
+        src_ips = meta.get("src_ip", pd.Series(["0.0.0.0"] * n_meta)).fillna("0.0.0.0").astype(str).values
+        dst_ips = meta.get("dst_ip", pd.Series(["0.0.0.0"] * n_meta)).fillna("0.0.0.0").astype(str).values
+        ts_series = pd.to_datetime(meta.get("timestamp", pd.Series(dtype=str)), errors="coerce")
+        timestamps = np.array(ts_series.values, dtype="datetime64[ns]")
+        conv_keys = [tuple(sorted([s, d])) for s, d in zip(src_ips, dst_ips)]
+
+        groups: dict = {}
+        for idx, key in enumerate(conv_keys):
+            groups.setdefault(key, []).append(idx)
+
+        window_ns = np.timedelta64(window_size, "s")
+        for _, indices in groups.items():
+            if len(indices) < 2:
+                continue
+
+            ts_vals = np.array([timestamps[i] for i in indices], dtype="datetime64[ns]")
+            ts_vals = np.where(np.isnat(ts_vals), np.datetime64(0, "ns"), ts_vals)
+            order = np.argsort(ts_vals)
+            sorted_idxs = [indices[o] for o in order]
+            sorted_ts = ts_vals[order]
+
+            lo = 0
+            for hi in range(1, len(sorted_idxs)):
+                while sorted_ts[hi] - sorted_ts[lo] > window_ns:
+                    lo += 1
+                if hi == lo:
+                    continue
+
+                for j in range(lo, hi):
+                    u, v = sorted_idxs[j], sorted_idxs[hi]
+                    delta_s = float((sorted_ts[hi] - sorted_ts[j]) / np.timedelta64(1, "s"))
+                    weight = float(max(0.0, 1.0 - delta_s / window_size))
+                    raw_sources.extend([u, v])
+                    raw_targets.extend([v, u])
+                    raw_weights.extend([weight, weight])
+
+    if raw_sources:
+        node_best: dict = defaultdict(list)
+        for ei, (s, w) in enumerate(zip(raw_sources, raw_weights)):
+            node_best[s].append((w, ei))
+
+        keep_set: set = set()
+        for _, wlist in node_best.items():
+            top = sorted(wlist, key=lambda t: -t[0])[:MAX_EDGES_PER_NODE]
+            for _, ei in top:
+                keep_set.add(ei)
+
+        keep = sorted(keep_set)
+        sources = [raw_sources[i] for i in keep]
+        targets = [raw_targets[i] for i in keep]
+        weights = [raw_weights[i] for i in keep]
+    else:
+        sources, targets, weights = [], [], []
+
+    if n_nodes > n_meta:
+        synth_idx = np.arange(n_meta, n_nodes)
+        sources.extend(synth_idx.tolist())
+        targets.extend(synth_idx.tolist())
+        weights.extend([0.5] * len(synth_idx))
+
+    if not sources:
+        idx_self = np.arange(n_nodes)
+        sources = idx_self.tolist()
+        targets = idx_self.tolist()
+        weights = [1.0] * n_nodes
+
+    edge_index = torch.tensor([sources, targets], dtype=torch.long)
+    edge_weight = torch.tensor(weights, dtype=torch.float)
+    return Data(x=x, edge_index=edge_index, edge_weight=edge_weight, y=y)
+
+
+def split_indices(labels: np.ndarray) -> tuple:
+    """Create deterministic 60/20/20 stratified splits."""
+    indices = np.arange(len(labels))
+    idx_trainval, idx_test = train_test_split(
+        indices,
+        test_size=0.20,
+        stratify=labels,
+        random_state=SEED,
+    )
+    idx_train, idx_val = train_test_split(
+        idx_trainval,
+        test_size=0.25,
+        stratify=labels[idx_trainval],
+        random_state=SEED,
+    )
+    return idx_train, idx_val, idx_test
+
+
 # ── Graph splitting ────────────────────────────────────────────────────────────
 
 def split_graph(
@@ -550,72 +667,97 @@ def build_graph(window_size: int = WINDOW_SECONDS, output_suffix: str = "") -> d
     logger.info("=== Graph Builder (v3 – window=%ds, suffix='%s') ===", window_size, output_suffix)
 
     # 1. Load processed feature data
-    csv_path     = PROC_DIR / "clean_flows.csv"
-    feature_cols = joblib.load(PROC_DIR / "feature_names.joblib")
-    logger.info("Loading features from %s …", csv_path)
-    df_feats = pd.read_csv(csv_path)
+    feature_cols = joblib.load(FEATURE_NAMES_PATH)
+    logger.info("Loading features from %s …", CLEAN_FLOWS_PATH)
+    df_feats = pd.read_csv(CLEAN_FLOWS_PATH)
 
     # 2. Load / generate flow metadata (IP + timestamp) from raw CSVs
-    meta_path = PROC_DIR / "flow_metadata.csv"
-    if meta_path.exists():
+    if FLOW_METADATA_PATH.exists():
         logger.info("Loading cached flow_metadata.csv …")
-        df_meta = pd.read_csv(meta_path, parse_dates=["timestamp"])
+        df_meta = pd.read_csv(FLOW_METADATA_PATH, parse_dates=["timestamp"])
     else:
         logger.info("Extracting flow metadata from raw CSVs …")
-        df_meta = load_flow_metadata(RAW_DIR)
-        df_meta.to_csv(meta_path, index=False)
-        logger.info("Saved flow_metadata.csv → %s", meta_path)
+        df_meta = load_flow_metadata(RAW_DATA_DIR)
+        df_meta.to_csv(FLOW_METADATA_PATH, index=False)
+        logger.info("Saved flow_metadata.csv → %s", FLOW_METADATA_PATH)
 
     # 3. Stratified sample (features + metadata kept aligned)
-    df_feats, df_meta = stratified_sample(
-        df_feats, df_meta, SAMPLES_PER_CLASS, MAX_TOTAL_FLOWS
+    df_feats, df_meta = stratified_sample(df_feats, df_meta, SAMPLES_PER_CLASS, MAX_TOTAL_FLOWS)
+
+    avail = [c for c in feature_cols if c in df_feats.columns]
+    node_features = df_feats[avail].values
+    labels = df_feats["label"].values
+
+    # DATA LEAKAGE PREVENTION
+    # ═══════════════════════
+    # SMOTE is applied ONLY after train/val/test split.
+    # Val and test sets use original (non-synthetic) samples only.
+    # This ensures evaluation reflects real-world performance.
+    # Reference: Blagus & Lusa (2013) - SMOTE for high-dimensional
+    # class-imbalanced data.
+    idx_train, idx_val, idx_test = split_indices(labels)
+
+    # 4. Apply SMOTE ONLY to training split
+    x_train = node_features[idx_train]
+    y_train = labels[idx_train]
+    x_train_resampled, y_train_resampled = apply_smote(x_train, y_train)
+
+    x_val = node_features[idx_val]
+    y_val = labels[idx_val]
+    x_test = node_features[idx_test]
+    y_test = labels[idx_test]
+
+    # 5. Rebuild edges separately per split
+    train_data = build_pyg_graph(
+        x_train_resampled,
+        y_train_resampled,
+        df_meta.iloc[idx_train].reset_index(drop=True),
+        window_size=window_size,
     )
-
-    # 4. Build conversation edges (use parameterised window_size)
-    edge_index, edge_weight, x, y = build_edges_conversation(
-        df_feats, df_meta, feature_cols, window_seconds=window_size
+    val_data = build_pyg_graph(
+        x_val,
+        y_val,
+        df_meta.iloc[idx_val].reset_index(drop=True),
+        window_size=window_size,
     )
-
-    # 5. Apply SMOTE on node features (not graph edges)
-    x_np, y_np = apply_smote(x.numpy(), y.numpy())
-    x = torch.tensor(x_np, dtype=torch.float)
-    y = torch.tensor(y_np, dtype=torch.long)
-
-    # Synthetic SMOTE nodes have no conversation context → self-loops, weight=0.5
-    n_original  = edge_index.max().item() + 1 if edge_index.numel() > 0 else 0
-    n_synthetic = x.size(0) - n_original
-    if n_synthetic > 0:
-        synth_idx   = torch.arange(n_original, x.size(0))
-        self_loops  = torch.stack([synth_idx, synth_idx])
-        synth_wt    = torch.full((n_synthetic,), 0.5)
-        edge_index  = torch.cat([edge_index, self_loops], dim=1)
-        edge_weight = torch.cat([edge_weight, synth_wt])
-        logger.info("Added %d self-loop edges for synthetic SMOTE nodes.", n_synthetic)
+    test_data = build_pyg_graph(
+        x_test,
+        y_test,
+        df_meta.iloc[idx_test].reset_index(drop=True),
+        window_size=window_size,
+    )
+    splits = {"train": train_data, "val": val_data, "test": test_data}
 
     logger.info(
-        "Final graph – nodes=%d  edges=%d  features=%d",
-        x.size(0), edge_index.size(1), x.size(1),
+        "Final splits – train=%d nodes, val=%d nodes, test=%d nodes",
+        train_data.num_nodes, val_data.num_nodes, test_data.num_nodes,
     )
 
-    # 6. Visualise a 50-node subgraph (upgraded: edge width + node size)
-    visualise_subgraph(x, y, edge_index, edge_weight, n_nodes=50)
+    # 6. Visualise training subgraph
+    visualise_subgraph(train_data.x, train_data.y, train_data.edge_index, train_data.edge_weight, n_nodes=50)
 
-    # 7. Split into train / val / test
-    splits = split_graph(x, y, edge_index, edge_weight)
-
-    # 8. Persist splits with optional suffix in filename
+    # 7. Persist splits
+    split_paths = get_split_paths(window_size=window_size)
     for name, data in splits.items():
-        out = SPLITS_DIR / f"{name}{output_suffix}.pt"
+        if output_suffix and output_suffix != f"_w{window_size}":
+            out = BASE_DIR / "data" / "splits" / f"{name}{output_suffix}.pt"
+        else:
+            out = split_paths[name]
         torch.save(data, out)
         logger.info("Saved %s", out)
 
-    n_nodes   = x.size(0)
-    n_edges   = edge_index.size(1) // 2
-    degrees   = torch.zeros(n_nodes, dtype=torch.long)
-    degrees.scatter_add_(0, edge_index[0], torch.ones(edge_index.size(1), dtype=torch.long))
-    avg_deg   = float(degrees.float().mean())
-    density   = n_edges / max(n_nodes * (n_nodes - 1) / 2, 1)
-    isolated  = int((degrees == 0).sum())
+    n_nodes = sum(d.num_nodes for d in splits.values())
+    directed_edges = sum(d.num_edges for d in splits.values())
+    n_edges = directed_edges // 2
+    avg_deg = directed_edges / max(n_nodes, 1)
+    density = n_edges / max(n_nodes * (n_nodes - 1) / 2, 1)
+
+    isolated = 0
+    for d in splits.values():
+        deg = torch.zeros(d.num_nodes, dtype=torch.long)
+        if d.num_edges > 0:
+            deg.scatter_add_(0, d.edge_index[0], torch.ones(d.num_edges, dtype=torch.long))
+        isolated += int((deg == 0).sum())
 
     logger.info("✅  Graph construction complete (window=%ds).", window_size)
     return {
@@ -662,9 +804,7 @@ def run_ablation_study(
     if window_sizes is None:
         window_sizes = [10, 30, 60]
 
-    results_dir = BASE_DIR / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
-    out_csv  = csv_path or (results_dir / "ablation_window_sizes.csv")
+    out_csv  = csv_path or ABLATION_PATH
     out_png  = PLOTS_DIR / "ablation_window_comparison.png"
 
     rows = []

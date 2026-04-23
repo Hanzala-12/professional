@@ -22,6 +22,7 @@ The MLP baseline ignores graph structure entirely.
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch_geometric.data import Data
 from torch_geometric.nn import GATConv, BatchNorm, global_mean_pool
 
 # UPGRADED v3 — reproducibility + ablation + significance
@@ -166,35 +167,24 @@ class TrafficGNN(nn.Module):
             return out, (attn_ei, attn_w)
         return out
 
-    def get_embeddings(
-        self,
-        x: torch.Tensor,
-        edge_index: torch.Tensor,
-        edge_weight: torch.Tensor = None,
-    ) -> torch.Tensor:
-        """Return 32-d node embeddings (before classifier head) for t-SNE.
+    def get_embeddings(self, data: Data) -> torch.Tensor:
+        """Return penultimate layer embeddings for t-SNE visualization."""
+        x, edge_index = data.x, data.edge_index
+        edge_weight = getattr(data, "edge_weight", None)
 
-        Parameters
-        ----------
-        x           : FloatTensor [N, F]
-        edge_index  : LongTensor  [2, E]
-        edge_weight : FloatTensor [E]  Optional conversation-time weights.
+        x = self.gat1(x, edge_index, edge_attr=edge_weight)
+        x = self.bn1(x)
+        x = F.elu(x)
+        x = F.dropout(x, p=self.dropout, training=False)
 
-        Returns
-        -------
-        torch.Tensor  [N, 32]
-        """
-        self.eval()
-        with torch.no_grad():
-            x = self.gat1(x, edge_index, edge_attr=edge_weight)
-            x = self.bn1(x)
-            x = F.elu(x)
-            x = self.gat2(x, edge_index, edge_attr=edge_weight)
-            x = self.bn2(x)
-            x = F.elu(x)
-            x = self.gat3(x, edge_index, edge_attr=edge_weight)
-            x = self.bn3(x)
-            x = F.elu(x)
+        x = self.gat2(x, edge_index, edge_attr=edge_weight)
+        x = self.bn2(x)
+        x = F.elu(x)
+        x = F.dropout(x, p=self.dropout, training=False)
+
+        x = self.gat3(x, edge_index, edge_attr=edge_weight)
+        x = self.bn3(x)
+        x = F.elu(x)
         return x
 
 
@@ -321,5 +311,6 @@ if __name__ == "__main__":
     out_mlp = mlp(x, edge_weight=ew)        # edge_weight ignored by MLP
     print("Output shape:", out_mlp.shape)   # [100, 6]
 
-    emb = gnn.get_embeddings(x, ei, edge_weight=ew)
+    sample_data = Data(x=x, edge_index=ei, edge_weight=ew)
+    emb = gnn.get_embeddings(sample_data)
     print("\nEmbeddings shape:", emb.shape)  # [100, 32]

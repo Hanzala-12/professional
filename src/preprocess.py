@@ -27,6 +27,14 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
+from config import (
+    CLEAN_FLOWS_PATH,
+    ENCODER_PATH,
+    FEATURE_NAMES_PATH,
+    PROCESSED_DATA_DIR,
+    RAW_DATA_DIR,
+    SCALER_PATH,
+)
 
 # UPGRADED v3 — reproducibility + ablation + significance
 # ── Reproducibility ──────────────────────
@@ -67,10 +75,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-BASE_DIR   = Path(__file__).resolve().parent.parent
-RAW_DIR    = BASE_DIR / "data" / "raw"
-PROC_DIR   = BASE_DIR / "data" / "processed"
-PROC_DIR.mkdir(parents=True, exist_ok=True)
+RAW_DIR = RAW_DATA_DIR
+PROC_DIR = PROCESSED_DATA_DIR
 
 # ── Feature columns (flow-level metadata – NO payload) ────────────────────────
 FEATURE_COLS = [
@@ -287,16 +293,16 @@ def preprocess(sample: bool = False) -> None:
     df = df.reset_index(drop=True)
 
     # ── Save artefacts ────────────────────────────────────────────────────────
-    csv_out = PROC_DIR / "clean_flows.csv"
+    csv_out = CLEAN_FLOWS_PATH
     df.to_csv(csv_out, index=False)
     logger.info("Saved  %s  (%d rows × %d cols)", csv_out, *df.shape)
 
-    joblib.dump(scaler, PROC_DIR / "scaler.joblib")
+    joblib.dump(scaler, SCALER_PATH)
     joblib.dump(
         {"label_map": LABEL_MAP, "class_names": CLASS_NAMES},
-        PROC_DIR / "label_encoder.joblib",
+        ENCODER_PATH,
     )
-    joblib.dump(feature_cols, PROC_DIR / "feature_names.joblib")
+    joblib.dump(feature_cols, FEATURE_NAMES_PATH)
 
     logger.info("✅  Preprocessing complete.  Artefacts in %s", PROC_DIR)
 

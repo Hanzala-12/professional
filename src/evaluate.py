@@ -69,9 +69,20 @@ from sklearn.metrics import (
     f1_score,
 )
 from torch_geometric.loader import DataLoader
+from torch_geometric.data import Data
+from torch_geometric.utils import subgraph
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import (
+    METRICS_PATH,
+    PLOTS_DIR,
+    RUNS_DIR,
+    SIGNIFICANCE_PATH,
+    get_default_model_path,
+    get_model_path,
+    get_split_paths,
+)
 from model import get_model
 
 # ── Reproducibility (v3 – full determinism) ──────────────────────────────────
@@ -95,12 +106,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-BASE_DIR    = Path(__file__).resolve().parent.parent
-SPLITS_DIR  = BASE_DIR / "data" / "splits"
-RESULTS_DIR = BASE_DIR / "results"
-PLOTS_DIR   = RESULTS_DIR / "plots"
-MODELS_DIR  = RESULTS_DIR / "models"   # UPGRADED v3: seed-stamped checkpoints
-RUNS_DIR    = RESULTS_DIR / "runs"     # UPGRADED v3: per-run JSON metrics
+SPLIT_PATHS = get_split_paths(window_size=30)
+RESULTS_DIR = METRICS_PATH.parent
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -363,50 +370,61 @@ def plot_gnn_vs_mlp(
     logger.info("Saved %s", out)
 
 
-def plot_tsne(model: torch.nn.Module, test_data, max_points: int = 3000) -> None:
-    """t-SNE of 32-d node embeddings coloured by true class label.
-
-    Parameters
-    ----------
-    model      : TrafficGNN (must have get_embeddings method).
-    test_data  : PyG Data object.
-    max_points : int  Cap on number of nodes for speed (default 3000).
-    """
+def plot_tsne_embeddings(model, data, device, n_samples: int = 500, save_path: Path = None):
+    """Extract node embeddings and visualize with t-SNE safely on a subgraph."""
     if not hasattr(model, "get_embeddings"):
         logger.warning("Model does not expose get_embeddings; skipping t-SNE.")
         return
 
-    n     = test_data.x.size(0)
-    idx   = np.random.choice(n, min(n, max_points), replace=False)
-    x_sub = test_data.x[idx].to(DEVICE)
-    ei    = test_data.edge_index
-    # UPGRADED v2: pass edge_weight into get_embeddings
-    ew    = getattr(test_data, "edge_weight", None)
-    if ew is not None:
-        ew = ew.to(DEVICE)
+    model.eval()
 
-    emb   = model.get_embeddings(x_sub, ei, edge_weight=ew).cpu().numpy()
-    y_sub = test_data.y[idx].numpy()
+    # STEP 1: Select subset of node indices
+    n = min(n_samples, data.num_nodes)
+    subset_idx = torch.randperm(data.num_nodes)[:n]
 
-    logger.info("Running t-SNE on %d nodes …", len(idx))
+    # STEP 2: Build proper subgraph with relabeled node IDs
+    sub_edge_index, edge_mask = subgraph(
+        subset_idx,
+        data.edge_index,
+        relabel_nodes=True,
+        num_nodes=data.num_nodes,
+        return_edge_mask=True,
+    )
+
+    # STEP 3: Build Data object for the subset
+    sub_data = Data(
+        x=data.x[subset_idx],
+        edge_index=sub_edge_index,
+        y=data.y[subset_idx],
+    )
+    if hasattr(data, "edge_weight") and data.edge_weight is not None:
+        sub_data.edge_weight = data.edge_weight[edge_mask]
+
+    # STEP 4: Get embeddings
+    with torch.no_grad():
+        sub_data = sub_data.to(device)
+        embeddings = model.get_embeddings(sub_data).cpu().numpy()
+
+    # STEP 5: Run t-SNE
     tsne = TSNE(n_components=2, random_state=SEED, perplexity=30, n_iter=1000)
-    emb2d = tsne.fit_transform(emb)
+    coords = tsne.fit_transform(embeddings)
 
-    palette = plt.cm.get_cmap("tab10", NUM_CLASSES)
-    fig, ax = plt.subplots(figsize=(9, 7))
-    for cls_id in sorted(np.unique(y_sub)):
-        mask = y_sub == cls_id
-        ax.scatter(
-            emb2d[mask, 0], emb2d[mask, 1],
-            c=[palette(cls_id)], s=10, alpha=0.6,
-            label=CLASS_NAMES[cls_id],
-        )
-    ax.set_title("t-SNE of GNN Node Embeddings")
-    ax.legend(markerscale=2, fontsize=9)
-    ax.set_xticks([])
-    ax.set_yticks([])
+    # STEP 6: Plot
+    labels_np = sub_data.y.cpu().numpy()
+    label_names = ["BENIGN", "DoS", "PortScan", "Bot", "WebAttack", "Infiltration"]
+    colors = ["#2ecc71", "#e74c3c", "#3498db", "#f39c12", "#9b59b6", "#1abc9c"]
+
+    fig, ax = plt.subplots(figsize=(10, 8))
+    for i, (name, color) in enumerate(zip(label_names, colors)):
+        mask = labels_np == i
+        if mask.sum() > 0:
+            ax.scatter(coords[mask, 0], coords[mask, 1], c=color, label=name, alpha=0.6, s=20)
+
+    ax.set_title(f"t-SNE of GNN Node Embeddings\n(n={n} flows, colored by true label)")
+    ax.legend(bbox_to_anchor=(1.05, 1), loc="upper left")
     plt.tight_layout()
-    out = PLOTS_DIR / "tsne_embeddings.png"
+
+    out = save_path or (PLOTS_DIR / "tsne_embeddings.png")
     fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)
     logger.info("Saved %s", out)
@@ -447,7 +465,7 @@ def save_metrics(metrics: dict, ms_per: float, model_type: str) -> None:
             )
     lines.append("")
 
-    out = RESULTS_DIR / "metrics.txt"
+    out = METRICS_PATH
     with open(out, "a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
     for line in lines:
@@ -631,20 +649,21 @@ def evaluate_model(model_type: str) -> tuple:
     """
     logger.info("── Evaluating %s ──", model_type.upper())
 
-    test_data    = torch.load(SPLITS_DIR / "test.pt", weights_only=False)
+    test_data    = torch.load(SPLIT_PATHS["test"], weights_only=False)
     num_features = test_data.x.size(1)
     model        = get_model(model_type, num_features, NUM_CLASSES).to(DEVICE)
 
-    # UPGRADED v3: search for seed-stamped checkpoint first, then fall back to legacy path
-    ckpt = None
-    seed_ckpts = sorted(MODELS_DIR.glob(f"best_model_{model_type}_seed*.pt")) if MODELS_DIR.exists() else []
-    if seed_ckpts:
-        ckpt = seed_ckpts[-1]   # pick highest seed or most recent
-        logger.info("Using seed-stamped checkpoint: %s", ckpt)
-    else:
-        ckpt = RESULTS_DIR / f"best_model_{model_type}.pt"  # legacy fallback
+    ckpt = (
+        get_default_model_path()
+        if model_type == "gnn"
+        else get_model_path(model_type=model_type, seed=42)
+    )
     if not ckpt.exists():
-        logger.error("Checkpoint not found: %s  — run train.py first.", ckpt)
+        logger.error(
+            "Model not found at %s. Run train.py first with --model_type %s --seed 42",
+            ckpt,
+            model_type,
+        )
         raise FileNotFoundError(ckpt)
 
     model.load_state_dict(torch.load(ckpt, map_location=DEVICE, weights_only=True))
@@ -661,7 +680,7 @@ def evaluate_model(model_type: str) -> tuple:
 
     if model_type == "gnn":
         plot_attention_heatmap(model, test_data)
-        plot_tsne(model, test_data)
+        plot_tsne_embeddings(model, test_data, DEVICE, n_samples=500, save_path=PLOTS_DIR / "tsne_embeddings.png")
 
     return preds, probs, labels
 
@@ -669,140 +688,86 @@ def evaluate_model(model_type: str) -> tuple:
 # ── Statistical significance report (UPGRADED v3) ────────────────────────────────────
 
 def generate_significance_report() -> None:
-    """Aggregate per-seed JSON files and produce a statistical significance report.
+    """Generate statistical significance report from multi-seed runs.
 
-    Reads all JSON files from results/runs/, groups by model type,
-    computes mean ± std for overall_f1, bot_f1, infiltration_f1, and accuracy
-    across seeds.  Writes:
-      - results/significance_report.txt
-      - results/plots/significance_comparison.png
-
-    Called automatically at the end of evaluate.py main execution.
-    Has no effect if results/runs/ is empty (no multi-seed runs done yet).
+    Gracefully handles partial results (for example, only GNN trained).
     """
-    if not RUNS_DIR.exists():
-        logger.info("No runs/ directory found; skipping significance report.")
+    run_files = glob.glob(str(RUNS_DIR / "*.json"))
+    if not run_files:
+        print("No run files found in results/runs/. Train models first.")
         return
 
-    json_files = list(RUNS_DIR.glob("*_metrics.json"))
-    if not json_files:
-        logger.info("No run metrics found in %s; skipping significance report.", RUNS_DIR)
+    results = {"gnn": [], "mlp": [], "rf": []}
+    for fpath in run_files:
+        with open(fpath, encoding="utf-8") as fp:
+            data = json.load(fp)
+        model_type = data.get("model", "unknown")
+        if model_type in results:
+            results[model_type].append(data)
+
+    available = {k: v for k, v in results.items() if len(v) > 0}
+    if "gnn" not in available:
+        print("No GNN results found. Run train.py --model_type gnn first.")
         return
 
-    # Load all runs
-    from collections import defaultdict
-    runs: dict = defaultdict(list)
-    for f in json_files:
-        with open(f, encoding="utf-8") as fh:
-            d = json.load(fh)
-        runs[d["model"]].append(d)
-
-    MODEL_DISPLAY = {"rf": "Random Forest", "mlp": "MLP Baseline", "gnn": "TrafficGNN"}
-    METRICS = [("overall_f1", "Overall F1-Score"),
-               ("bot_f1",     "Bot Class F1 (stealthy attack)"),
-               ("infiltration_f1", "Infiltration Class F1 (stealthy attack)"),
-               ("accuracy",   "Accuracy")]
-    MODEL_ORDER = ["rf", "mlp", "gnn"]
-
-    def stats(model_key, metric_key):
-        vals = [r[metric_key] for r in runs.get(model_key, []) if r.get(metric_key) is not None]
-        if not vals:
-            return 0.0, 0.0
-        return float(np.mean(vals)), float(np.std(vals))
-
-    # ── Text report ────────────────────────────────────────────────────────────────────────
-    seeds_used = sorted({r["seed"] for lst in runs.values() for r in lst})
-    lines = [
+    report_lines = [
         "STATISTICAL SIGNIFICANCE REPORT",
-        "═" * 54,
-        f"Each model trained {len(seeds_used)}× with seeds {seeds_used}.",
-        "Results reported as mean ± std.",
+        "=" * 54,
+        f"Generated from: {len(run_files)} run file(s)",
+        f"Models found: {list(available.keys())}",
         "",
     ]
-    gnn_bot_mean, _   = stats("gnn", "bot_f1")
-    best_base_bot = max(stats(m, "bot_f1")[0] for m in ["rf", "mlp"] if m in runs)
-    gnn_inf_mean, _   = stats("gnn", "infiltration_f1")
-    best_base_inf = max(stats(m, "infiltration_f1")[0] for m in ["rf", "mlp"] if m in runs)
 
-    for metric_key, metric_label in METRICS:
-        lines.append(f"Metric: {metric_label}")
-        lines.append("─" * 53)
-        for mk in MODEL_ORDER:
-            if mk not in runs:
-                continue
-            mean, std = stats(mk, metric_key)
-            suffix = "  ← proposed" if mk == "gnn" else ""
-            lines.append(f"  {MODEL_DISPLAY[mk]:<18}: {mean:.3f} ± {std:.3f}{suffix}")
-        lines.append("")
+    def safe_stats(runs, metric):
+        vals = [r[metric] for r in runs if metric in r and r[metric] is not None]
+        if not vals:
+            return None, None
+        return float(np.mean(vals)), float(np.std(vals))
 
-    delta_bot = (gnn_bot_mean - best_base_bot) * 100
-    delta_inf = (gnn_inf_mean - best_base_inf) * 100
-    lines += [
-        "Interpretation:",
-        "  Low std (< 0.01) = stable, reproducible results",
-        f"  GNN improvement over best baseline = {delta_bot:+.1f}% on Bot F1",
-        f"  GNN improvement over best baseline = {delta_inf:+.1f}% on Infiltration F1",
+    metrics = [
+        ("overall_f1", "Overall F1-Score"),
+        ("bot_f1", "Bot Class F1 (stealthy)"),
+        ("infiltration_f1", "Infiltration Class F1 (stealthy)"),
     ]
 
-    report_txt = RESULTS_DIR / "significance_report.txt"
-    report_txt.write_text("\n".join(lines), encoding="utf-8")
-    logger.info("Significance report saved → %s", report_txt)
-    print("\n".join(lines))
+    for metric_key, metric_name in metrics:
+        report_lines.append(f"Metric: {metric_name}")
+        report_lines.append("-" * 54)
+        for model_name in ["rf", "mlp", "gnn"]:
+            if model_name not in available:
+                report_lines.append(f"  {model_name.upper():<14}: not yet trained")
+                continue
+            mean, std = safe_stats(available[model_name], metric_key)
+            if mean is None:
+                report_lines.append(f"  {model_name.upper():<14}: metric not found")
+            else:
+                n_runs = len(available[model_name])
+                marker = " <- proposed" if model_name == "gnn" else ""
+                report_lines.append(
+                    f"  {model_name.upper():<14}: {mean:.3f} +- {std:.3f} (n={n_runs} seeds){marker}"
+                )
+        report_lines.append("")
 
-    # ── Grouped bar chart with error bars ────────────────────────────────────────────
-    plot_metrics = [("overall_f1", "Overall F1"),
-                    ("bot_f1",     "Bot F1"),
-                    ("infiltration_f1", "Infiltration F1")]
-    mk_present = [mk for mk in MODEL_ORDER if mk in runs]
-    n_groups   = len(plot_metrics)
-    n_bars     = len(mk_present)
-    bar_w      = 0.2
-    x_grp      = np.arange(n_groups)
+    gnn_bot_mean, _ = safe_stats(available["gnn"], "bot_f1")
+    baseline_models = [m for m in ["rf", "mlp"] if m in available]
+    if baseline_models and gnn_bot_mean is not None:
+        baseline_bot_means = []
+        for model_name in baseline_models:
+            mean, _ = safe_stats(available[model_name], "bot_f1")
+            if mean is not None:
+                baseline_bot_means.append(mean)
+        if baseline_bot_means:
+            best_baseline_bot = max(baseline_bot_means)
+            delta = (gnn_bot_mean - best_baseline_bot) * 100
+            report_lines.append(f"GNN improvement over best baseline (Bot F1): {delta:+.1f}%")
+    else:
+        report_lines.append("Run RF and MLP models to see delta vs baseline.")
 
-    # Colour scheme: RF=blue, MLP=orange, GNN=red (highlighted)
-    colors = {"rf": "#4E79A7", "mlp": "#F28E2B", "gnn": "#E15759"}
-
-    fig, ax = plt.subplots(figsize=(11, 6))
-    for i, mk in enumerate(mk_present):
-        means = [stats(mk, mkey)[0] for mkey, _ in plot_metrics]
-        stds  = [stats(mk, mkey)[1] for mkey, _ in plot_metrics]
-        offset = (i - n_bars / 2 + 0.5) * bar_w
-        bars = ax.bar(
-            x_grp + offset, means,
-            width=bar_w, label=MODEL_DISPLAY[mk],
-            color=colors.get(mk, "#888"),
-            edgecolor="white", alpha=0.88,
-            yerr=stds, capsize=4, error_kw=dict(elinewidth=1.5, ecolor="#333"),
-        )
-        # Bold annotation for GNN bars
-        for bar, mean, std in zip(bars, means, stds):
-            ax.text(
-                bar.get_x() + bar.get_width() / 2,
-                bar.get_height() + std + 0.01,
-                f"{mean:.3f}",
-                ha="center", va="bottom", fontsize=7,
-                fontweight="bold" if mk == "gnn" else "normal",
-            )
-
-    ax.set_xticks(x_grp)
-    ax.set_xticklabels([lbl for _, lbl in plot_metrics], fontsize=11)
-    ax.set_ylim(0, 1.15)
-    ax.set_ylabel("Score")
-    ax.set_title(
-        "Model Comparison with Statistical Significance\n"
-        f"(mean ± std over {len(seeds_used)} seeds)",
-        fontsize=12, fontweight="bold",
-    )
-    ax.legend(fontsize=9)
-    ax.grid(axis="y", alpha=0.3)
-    plt.tight_layout()
-    out_png = PLOTS_DIR / "significance_comparison.png"
-    fig.savefig(out_png, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-    logger.info("Significance plot saved → %s", out_png)
-
-
-# ── Entry point ────────────────────────────────────────────────────────────────
+    report_text = "\n".join(report_lines)
+    with open(SIGNIFICANCE_PATH, "w", encoding="utf-8") as f:
+        f.write(report_text)
+    print(f"Significance report saved to {SIGNIFICANCE_PATH}")
+    print(report_text)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate trained model(s).")
@@ -815,7 +780,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     # Clear metrics file
-    (RESULTS_DIR / "metrics.txt").write_text("", encoding="utf-8")
+    METRICS_PATH.write_text("", encoding="utf-8")
 
     results = {}
     if args.model in ("gnn", "both"):
@@ -830,11 +795,12 @@ if __name__ == "__main__":
 
     # UPGRADED v2: minority class narrative + RF comparison plot
     if results:
-        train_data = torch.load(SPLITS_DIR / "train.pt", weights_only=False)
-        test_data  = torch.load(SPLITS_DIR / "test.pt",  weights_only=False)
+        train_data = torch.load(SPLIT_PATHS["train"], weights_only=False)
+        test_data  = torch.load(SPLIT_PATHS["test"],  weights_only=False)
         generate_comparison_narrative(results, train_data, test_data)
 
     # UPGRADED v3: statistical significance report (reads results/runs/*.json)
     generate_significance_report()
 
     logger.info("✅  Evaluation complete.  Plots in %s", PLOTS_DIR)
+

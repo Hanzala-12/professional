@@ -1,6 +1,26 @@
 # Encrypted Network Traffic Malware Classification Using Graph Neural Networks
 
 > **"Without Payload Inspection"** - classifies encrypted traffic as benign or malicious using flow-level metadata only (no DPI, no decryption).
+>
+> ⚠️ Note: `venv/`, `data/`, and model checkpoints are excluded from this repo via `.gitignore`. See Setup instructions below.
+
+---
+
+## Setup
+
+```bash
+# 1. Clone repo (no venv included — create your own)
+git clone <repo-url>
+cd encrypted-traffic-gnn
+
+# 2. Create virtual environment
+python -m venv venv
+source venv/bin/activate    # Linux/Mac
+venv\Scripts\activate       # Windows
+
+# 3. Install dependencies
+pip install -r requirements.txt
+```
 
 ---
 
