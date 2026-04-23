@@ -7,6 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 ARTIFACT_VERSION = "v1"
+NUM_CLASSES = 5  # Infiltration excluded (n=36, insufficient for evaluation)
+CLASS_NAMES = ["BENIGN", "DoS/DDoS", "PortScan", "Bot", "WebAttack"]
 SUPPORTED_SPLIT_MODES = ("random", "time", "host")
 SKLEARN_MODEL_TYPES = {"rf", "xgboost", "lightgbm"}
 TORCH_MODEL_TYPES = {"gnn", "mlp", "cnn1d", "tabtransformer"}

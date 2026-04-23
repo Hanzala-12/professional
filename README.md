@@ -1,13 +1,97 @@
-# Encrypted Network Traffic Malware Classification Using GNNs
+# Encrypted Network Traffic Classification with GNNs
 
-> Note: `venv/`, `data/`, split artifacts, and model checkpoints are git-ignored. Keep only source and lightweight configs in version control.
+> Graph Neural Networks vs classical ML baselines on CIC-IDS2017 — with honest evaluation under a strict time-based split.
 
-## Datasets
-- Primary dataset in this repo: **CIC-IDS2017** flow CSVs from UNB CIC.
-- Expected location: `data/raw/*.csv`.
-- Current pipeline is built for CIC-IDS2017 label mapping and flow schema.
+---
+
+## Overview
+
+This project investigates whether Graph Neural Networks (GNNs) can outperform classical machine learning models for classifying encrypted network traffic flows into attack categories, using **flow metadata only** (no payload inspection).
+
+Network flows are modelled as a graph where nodes are flows and edges connect flows that share feature-space proximity (k-NN cosine similarity). A 3-layer Graph Attention Network (GAT) with an MLP classification head is compared against six baselines under a rigorous, leak-free evaluation protocol.
+
+> **Note:** `venv/`, `data/`, split artifacts, and model checkpoints are git-ignored. Keep only source and lightweight configs in version control.
+
+---
+
+## Dataset
+
+**CIC-IDS2017** — Canadian Institute for Cybersecurity Intrusion Detection dataset  
+Source: `mdalamintalukder/cicids2017` on Kaggle  
+Size: ~2.8M rows across 8 CSV files (Monday–Friday captures)
+
+| Class | Label | Samples |
+|---|---|---|
+| BENIGN | 0 | 2,273,097 |
+| DoS/DDoS | 1 | 380,699 |
+| PortScan | 2 | 158,930 |
+| Bot | 3 | 1,966 |
+| WebAttack/BruteForce | 4 | 13,835 |
+| ~~Infiltration~~ | ~~5~~ | ~~36~~ — **excluded** |
+
+Infiltration (class 5) is excluded from all experiments — 36 samples is insufficient for reliable evaluation. All models use `NUM_CLASSES = 5` with contiguous labels 0–4.
+
+---
+
+## Models
+
+| Model | Type | Description |
+|---|---|---|
+| **GNN** | Graph | 3-layer GAT + MLP head |
+| MLP | Neural | 3-layer feedforward baseline |
+| CNN1D | Neural | 1D convolutional baseline |
+| TabTransformer | Neural | Transformer for tabular data |
+| Random Forest | Tree | Scikit-learn RF |
+| XGBoost | Tree | Gradient boosted trees |
+| LightGBM | Tree | Fast gradient boosting |
+
+---
+
+## Graph Construction
+
+Two edge construction modes are supported:
+
+| Mode | Flag | Description |
+|---|---|---|
+| **k-NN** (default) | `--edge_mode knn` | Connects each flow to its 10 nearest neighbors in feature space (cosine similarity). Provides meaningful relational signal without requiring real IP/timestamp data. |
+| Conversation | `--edge_mode conversation` | Connects flows sharing source/destination IP within a temporal window. Requires real metadata columns. |
+
+k-NN is the default because the Kaggle version of CIC-IDS2017 lacks Source IP, Destination IP, and Timestamp columns — these were synthesized from row indices and filenames, producing meaningless conversation edges.
+
+---
+
+## Experimental Setup
+
+- **Split strategy:** Time-based — Monday–Wednesday train, Thursday val, Friday test
+- **Graph construction:** k-NN feature-similarity (k=10, cosine metric)
+- **Class balancing:** Stratified sampling at 2,000 flows per class (9,966 total nodes)
+- **SMOTE:** Applied to training split only (leakage-safe)
+- **Seeds:** 5 seeds per model (42, 43, 44, 45, 46)
+- **Epochs:** 60 max with early stopping (patience=8)
+- **Evaluation:** Macro F1, Bot F1, Accuracy — mean ± std across 5 seeds
+- **Significance:** Welch t-test with 95% confidence intervals
+
+---
+
+## Evaluation Splits
+
+`graph_builder.py` supports three evaluation modes:
+- `random`: classic stratified split
+- `time`: chronological holdout (earliest train, latest test)
+- `host`: strict host-disjoint holdout (cross-partition flows dropped)
+
+---
+
+## Leakage Protections
+
+- SMOTE is applied **only** to the training split
+- Validation/test are guaranteed non-synthetic
+- Automated assertion fails if synthetic nodes appear in val/test
+
+---
 
 ## Setup (Reproducible)
+
 ```bash
 # clone
 git clone <repo-url>
@@ -22,7 +106,8 @@ venv\Scripts\activate           # Windows
 pip install -r requirements.lock.txt
 ```
 
-## One-Command Reproduce
+### One-Command Reproduce
+
 ```bash
 bash scripts/reproduce.sh
 ```
@@ -32,49 +117,27 @@ Windows:
 powershell -ExecutionPolicy Bypass -File scripts/reproduce.ps1
 ```
 
-The reproduce script does:
-1. Preprocess raw flows.
-2. Build leakage-safe graph splits using `time` holdout by default.
-3. Train baselines across 5 seeds.
-4. Evaluate checkpoints and generate significance report + confidence intervals.
+The reproduce script:
+1. Preprocesses raw flows
+2. Builds leakage-safe graph splits using `time` holdout + k-NN edges
+3. Trains all baselines across 5 seeds
+4. Evaluates checkpoints and generates significance report + confidence intervals
 
-## Evaluation Splits
-`graph_builder.py` now supports realistic evaluation modes:
-- `random`: classic stratified split.
-- `time`: chronological holdout (earliest train, latest test).
-- `host`: strict host-disjoint holdout (cross-partition flows dropped).
+---
 
-Example:
+## Usage
+
+### Build graph
 ```bash
-python src/graph_builder.py --split_mode time --window_size 30 --skip_ablation
+python src/graph_builder.py --split_mode time --window_size 30 --edge_mode knn --skip_ablation
 ```
 
-## Leakage Protections
-- SMOTE is applied **only** to the training split.
-- Validation/test are guaranteed non-synthetic.
-- Automated test fails if synthetic nodes appear in val/test.
-
-Run tests:
-```bash
-pytest
-```
-
-## Model Suite
-Implemented models:
-- `gnn`
-- `mlp`
-- `cnn1d`
-- `tabtransformer`
-- `rf`
-- `xgboost`
-- `lightgbm`
-
-Train one model:
+### Train one model
 ```bash
 python src/train.py --model_type gnn --seed 42 --split_mode time --window_size 30
 ```
 
-Train all models across multiple seeds:
+### Train all models across multiple seeds
 ```bash
 python src/run_experiments.py \
   --models gnn,mlp,rf,xgboost,lightgbm,cnn1d,tabtransformer \
@@ -83,62 +146,116 @@ python src/run_experiments.py \
   --window_size 30
 ```
 
-## Statistical Reporting
-Generate significance report and confidence intervals:
+### Generate significance report
 ```bash
 python src/evaluate.py --significance_only --split_mode time --window_size 30
 ```
 
+---
+
+## Results
+
 Outputs:
-- `results/significance_report.txt`
-- `results/significance_report.csv`
+- `results/significance_report.txt` / `.csv`
+- `results/ablation_window_sizes.csv`
+- `results/runs/*.json` (per-run metrics with `y_true`/`y_pred`)
+- `results/metrics.txt`
 
-## Results and Ablations
-- Window-size ablation CSV: `results/ablation_window_sizes.csv`
-- Per-run metrics JSON: `results/runs/*.json`
-- Evaluation metrics text: `results/metrics.txt`
-
-### Latest Metrics Snapshot
-This checkout does not include committed CIC-IDS2017 artifacts by design.
-After running `scripts/reproduce.sh`, use the generated `results/significance_report.csv`
-as the source of truth for mean/std and 95% CI tables.
-
-## Known Failure Cases
-- Rare classes (especially `Infiltration`) remain data-limited and unstable across seeds.
-- Host-holdout mode is intentionally strict and may reduce sample count due to cross-host flow drops.
-- If `xgboost`/`lightgbm` are missing, those baselines are skipped with explicit warnings.
+---
 
 ## Deployment Interface
-Stable inference contract (`v1`) is available via:
-- CLI: `src/predict.py`
-- API: `src/api.py` (`/v1/predict`)
 
-Contract requires:
-- `contract_version`
-- `model_type`
-- `seed`
-- full `features` dictionary matching preprocessing schema
+Stable inference contract (`v1`) available via:
+- **CLI:** `src/predict.py`
+- **API:** `src/api.py` (`/v1/predict`)
 
-Example CLI:
 ```bash
+# CLI demo
 python src/predict.py --demo --model_type gnn --seed 42 --split_mode time --window_size 30
-```
 
-Run API:
-```bash
+# API server
 uvicorn api:app --app-dir src --host 0.0.0.0 --port 8000
 ```
 
+---
+
+## Known Limitations
+
+**Dataset:**
+- Synthetic lab traffic — not real-world network captures
+- CIC-IDS2017 lacks Source IP / Destination IP / Timestamp columns in this Kaggle version
+- Infiltration class excluded (n=36)
+- Severe class imbalance (BENIGN = 80% of raw data)
+- Known label noise in CIC-IDS2017 (Web Attack encoding artifacts)
+
+**Evaluation:**
+- Friday test set is 65% PortScan — WebAttack class entirely absent from test split
+- Bot detection near-zero for all models due to temporal distribution shift
+- Single dataset — generalisability not validated
+
+**Model:**
+- k-NN graph edges leak label information if k is too large (mitigated by k=10)
+- 60 epoch training limit — TabTransformer shows high variance suggesting training instability
+
+---
+
+## Project Structure
+
+```
+src/
+  config.py           — Central path and artifact config (NUM_CLASSES=5)
+  preprocess.py       — CSV loading, cleaning, label encoding, scaling
+  graph_builder.py    — PyG graph construction (k-NN / conversation edges), time split, SMOTE
+  model.py            — GNN (GAT), MLP, CNN1D, TabTransformer
+  train.py            — Training loop, early stopping, artifact saving
+  evaluate.py         — Metrics, t-SNE, significance report
+  run_experiments.py  — Multi-seed orchestration
+  predict.py          — Inference CLI
+  api.py              — FastAPI HTTP endpoint
+
+data/
+  processed/          — Scaled features, label encoder, scaler
+  splits/             — Train/val/test PyG graph objects (.pt)
+
+results/
+  models/             — Saved model checkpoints
+  runs/               — Per-seed JSON metrics (includes y_true/y_pred)
+  plots/              — t-SNE embeddings
+  significance_report.txt
+  significance_report.csv
+  ablation_window_sizes.csv
+```
+
+---
+
 ## CI
+
 GitHub Actions pipeline (`.github/workflows/ci.yml`) runs:
-- lint (`ruff`)
-- type check (`mypy`)
-- unit + integration tests (`pytest`)
-- smoke train/eval test
+- lint (`ruff`), type check (`mypy`), tests (`pytest`), smoke train/eval
 
 ## Docker
-Build and run:
+
 ```bash
 docker build -t encrypted-traffic-gnn:latest .
 docker run --rm -it encrypted-traffic-gnn:latest
+```
+
+---
+
+## Platform
+
+- Kaggle Notebook, T4 GPU (x2)
+- PyTorch 2.10, CUDA 12.8, Python 3.12
+- PyTorch Geometric (latest)
+
+---
+
+## Citation
+
+```
+@misc{gnn-ids2017,
+  title  = {Encrypted Network Traffic Classification with Graph Neural Networks},
+  year   = {2026},
+  note   = {CIC-IDS2017, time-based evaluation, 7-model comparison, k-NN graph}
+}
 ```

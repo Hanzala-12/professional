@@ -14,7 +14,7 @@ from torch_geometric.nn import BatchNorm, GATConv
 class TrafficGNN(nn.Module):
     """GAT model for node-level flow classification."""
 
-    def __init__(self, num_features: int, num_classes: int = 6, dropout: float = 0.3):
+    def __init__(self, num_features: int, num_classes: int = 5, dropout: float = 0.3):
         super().__init__()
         self.dropout = dropout
 
@@ -94,7 +94,7 @@ class TrafficGNN(nn.Module):
 class BaselineMLP(nn.Module):
     """Feed-forward baseline for tabular flow features."""
 
-    def __init__(self, num_features: int, num_classes: int = 6, dropout: float = 0.3):
+    def __init__(self, num_features: int, num_classes: int = 5, dropout: float = 0.3):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(num_features, 256),
@@ -125,7 +125,7 @@ class BaselineMLP(nn.Module):
 class CNN1DBaseline(nn.Module):
     """Simple 1D-CNN baseline over per-flow tabular vectors."""
 
-    def __init__(self, num_features: int, num_classes: int = 6, dropout: float = 0.2):
+    def __init__(self, num_features: int, num_classes: int = 5, dropout: float = 0.2):
         super().__init__()
         self.conv = nn.Sequential(
             nn.Conv1d(1, 32, kernel_size=3, padding=1),
@@ -163,7 +163,7 @@ class TabTransformerBaseline(nn.Module):
     def __init__(
         self,
         num_features: int,
-        num_classes: int = 6,
+        num_classes: int = 5,
         d_model: int = 64,
         n_heads: int = 4,
         n_layers: int = 2,
@@ -208,7 +208,7 @@ class TabTransformerBaseline(nn.Module):
 def get_model(
     model_type: str,
     num_features: int,
-    num_classes: int = 6,
+    num_classes: int = 5,
     dropout: float = 0.3,
 ) -> nn.Module:
     model_type = model_type.lower().strip()

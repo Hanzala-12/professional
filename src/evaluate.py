@@ -26,7 +26,10 @@ from torch_geometric.utils import subgraph
 
 from config import (
     ALL_MODEL_TYPES,
+    CLASS_NAMES,
     METRICS_PATH,
+    NUM_CLASSES,
+    ENCODER_PATH,
     PLOTS_DIR,
     RUNS_DIR,
     SIGNIFICANCE_PATH,
@@ -39,7 +42,7 @@ from model import get_model
 
 SEED = 42
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-CLASS_NAMES = ["BENIGN", "DoS/DDoS", "PortScan", "Bot", "WebAttack", "Infiltration"]
+# CLASS_NAMES imported from config — single source of truth (5 classes)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -79,8 +82,19 @@ def _load_model(model_type: str, num_features: int, seed: int):
         raise FileNotFoundError(f"Model artifact not found: {model_path}")
 
     if model_type in TORCH_MODEL_TYPES:
-        model = get_model(model_type=model_type, num_features=num_features, num_classes=len(CLASS_NAMES))
-        model.load_state_dict(torch.load(model_path, map_location=DEVICE, weights_only=True))
+        # Derive num_classes from encoder if present, otherwise fall back to config
+        num_classes_local = NUM_CLASSES
+        try:
+            if Path(ENCODER_PATH).exists():
+                enc = joblib.load(ENCODER_PATH)
+                names = enc.get("class_names") if isinstance(enc, dict) else None
+                if names:
+                    num_classes_local = len(names)
+        except Exception:
+            pass
+
+        model = get_model(model_type=model_type, num_features=num_features, num_classes=num_classes_local)
+        model.load_state_dict(torch.load(model_path, map_location=DEVICE))
         model.to(DEVICE)
         model.eval()
         return model
@@ -111,14 +125,59 @@ def _predict(model_type: str, model, data: Data) -> tuple[np.ndarray, np.ndarray
 
 
 def _compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
-    report = classification_report(y_true, y_pred, target_names=CLASS_NAMES, output_dict=True, zero_division=0)
+    # Prefer authoritative class names from the preprocessing encoder if available
+    class_names = None
+    try:
+        if Path(ENCODER_PATH).exists():
+            enc = joblib.load(ENCODER_PATH)
+            class_names = enc.get("class_names", None) if isinstance(enc, dict) else None
+    except Exception:
+        class_names = None
+
+    if class_names is None:
+        class_names = CLASS_NAMES
+
+    def _name_for(idx):
+        try:
+            if isinstance(class_names, dict):
+                return class_names.get(int(idx), f"cls_{idx}")
+            return class_names[int(idx)]
+        except Exception:
+            return f"cls_{idx}"
+
+    active_labels = sorted(set(y_true) | set(y_pred))
+    active_names = [_name_for(i) for i in active_labels]
+    report = classification_report(
+        y_true, y_pred, labels=active_labels,
+        target_names=active_names, output_dict=True, zero_division=0,
+    )
+
+    # Determine bot/web indices robustly from class names
+    bot_idx = None
+    web_idx = None
+    if isinstance(class_names, dict):
+        for k, v in class_names.items():
+            name = str(v).lower()
+            if "bot" in name and bot_idx is None:
+                bot_idx = int(k)
+            if "web" in name and web_idx is None:
+                web_idx = int(k)
+    else:
+        for k, v in enumerate(class_names):
+            name = str(v).lower()
+            if "bot" in name and bot_idx is None:
+                bot_idx = int(k)
+            if "web" in name and web_idx is None:
+                web_idx = int(k)
+
+    bot_idx = 3 if bot_idx is None else bot_idx
+    web_idx = 4 if web_idx is None else web_idx
+
     return {
         "accuracy": float(accuracy_score(y_true, y_pred)),
         "overall_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
-        "bot_f1": float(f1_score(y_true == 3, y_pred == 3, average="binary", zero_division=0)),
-        "infiltration_f1": float(
-            f1_score(y_true == 5, y_pred == 5, average="binary", zero_division=0)
-        ),
+        "bot_f1": float(f1_score(y_true == bot_idx, y_pred == bot_idx, average="binary", zero_division=0)),
+        "webattack_f1": float(f1_score(y_true == web_idx, y_pred == web_idx, average="binary", zero_division=0)),
         "report": report,
     }
 
@@ -131,7 +190,7 @@ def save_metrics_block(model_type: str, split_mode: str, window_size: int, metri
         f"Accuracy            : {metrics['accuracy']:.4f}",
         f"Macro F1            : {metrics['overall_f1']:.4f}",
         f"Bot F1              : {metrics['bot_f1']:.4f}",
-        f"Infiltration F1     : {metrics['infiltration_f1']:.4f}",
+        f"WebAttack F1        : {metrics['webattack_f1']:.4f}",
         "",
     ]
     with open(METRICS_PATH, "a", encoding="utf-8") as file_obj:
@@ -154,7 +213,7 @@ def plot_tsne_embeddings(
     n = min(n_samples, data.num_nodes)
     subset_idx = torch.randperm(data.num_nodes)[:n]
 
-    sub_edge_index, edge_mask = subgraph(
+    sub_edge_index, _, edge_mask = subgraph(
         subset_idx,
         data.edge_index,
         relabel_nodes=True,
@@ -177,7 +236,7 @@ def plot_tsne_embeddings(
     coords = TSNE(n_components=2, random_state=SEED, perplexity=30, max_iter=1000).fit_transform(embeddings)
 
     labels_np = sub_data.y.cpu().numpy()
-    colors = ["#2ecc71", "#e74c3c", "#3498db", "#f39c12", "#9b59b6", "#1abc9c"]
+    colors = ["#2ecc71", "#e74c3c", "#3498db", "#f39c12", "#9b59b6"]
 
     fig, ax = plt.subplots(figsize=(10, 8))
     for idx, (name, color) in enumerate(zip(CLASS_NAMES, colors)):
@@ -201,7 +260,7 @@ def evaluate_one_model(
     tsne_samples: int,
 ) -> dict:
     split_paths = get_split_paths(window_size=window_size, split_mode=split_mode)
-    test_data = torch.load(split_paths["test"], weights_only=False)
+    test_data = torch.load(split_paths["test"])
     model = _load_model(model_type=model_type, num_features=int(test_data.x.shape[1]), seed=seed)
 
     y_true = test_data.y.cpu().numpy()
@@ -236,7 +295,7 @@ def generate_significance_report(split_mode: str, window_size: int) -> dict[str,
             row = json.load(file_obj)
         grouped.setdefault(row["model"], []).append(row)
 
-    metric_keys = ["overall_f1", "bot_f1", "infiltration_f1", "accuracy"]
+    metric_keys = ["overall_f1", "bot_f1", "webattack_f1", "accuracy"]
     summary: dict[str, dict[str, dict[str, float]]] = {}
 
     lines = [

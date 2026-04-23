@@ -24,8 +24,11 @@ from torch_geometric.loader import DataLoader
 from config import (
     ALL_MODEL_TYPES,
     ARTIFACT_VERSION,
+    CLASS_NAMES,
     FEATURE_NAMES_PATH,
+    ENCODER_PATH,
     MODELS_DIR,
+    NUM_CLASSES,
     PLOTS_DIR,
     RESULTS_DIR,
     RUNS_DIR,
@@ -40,7 +43,6 @@ from model import get_model
 
 SEED = 42
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-NUM_CLASSES = 6
 
 MAX_EPOCHS_DEFAULT = 60
 BATCH_SIZE = 1024
@@ -50,7 +52,15 @@ EARLY_STOPPING_PATIENCE = 8
 LR_PATIENCE = 4
 LR_FACTOR = 0.5
 
-CLASS_NAMES = ["BENIGN", "DoS/DDoS", "PortScan", "Bot", "WebAttack", "Infiltration"]
+# Per-model hyperparameters — TabTransformer needs lower LR to avoid early collapse
+MODEL_HYPERPARAMS: dict[str, dict] = {
+    "gnn":            {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.3},
+    "mlp":            {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.3},
+    "cnn1d":          {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.2},
+    "tabtransformer": {"lr": 3e-4, "weight_decay": 5e-5, "dropout": 0.2},
+}
+
+# CLASS_NAMES imported from config — single source of truth (5 classes, Infiltration excluded)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -87,15 +97,15 @@ def summarize_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float
         "accuracy": float(accuracy_score(y_true, y_pred)),
         "overall_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
         "bot_f1": binary_class_f1(y_true, y_pred, class_idx=3),
-        "infiltration_f1": binary_class_f1(y_true, y_pred, class_idx=5),
+        "webattack_f1": binary_class_f1(y_true, y_pred, class_idx=4),
     }
 
 
 def load_splits(window_size: int, split_mode: str) -> tuple[Data, Data, Data]:
     split_paths = get_split_paths(window_size=window_size, split_mode=split_mode)
-    train_data = torch.load(split_paths["train"], weights_only=False)
-    val_data = torch.load(split_paths["val"], weights_only=False)
-    test_data = torch.load(split_paths["test"], weights_only=False)
+    train_data = torch.load(split_paths["train"])
+    val_data = torch.load(split_paths["val"])
+    test_data = torch.load(split_paths["test"])
     return train_data, val_data, test_data
 
 
@@ -124,11 +134,32 @@ def _train_torch_model(
     max_epochs: int,
 ) -> tuple[nn.Module, float, dict[str, list[float]], Path]:
     set_seed(seed)
-    model = get_model(model_type=model_type, num_features=train_data.x.shape[1], num_classes=NUM_CLASSES).to(DEVICE)
+    hp = MODEL_HYPERPARAMS.get(model_type, {"lr": LR, "weight_decay": WEIGHT_DECAY, "dropout": 0.3})
+    # Prefer encoder-driven class count when available; otherwise fall back to config
+    num_classes_local = NUM_CLASSES
+    try:
+        if Path(ENCODER_PATH).exists():
+            enc = joblib.load(ENCODER_PATH)
+            names = enc.get("class_names") if isinstance(enc, dict) else None
+            if names:
+                num_classes_local = len(names)
+    except Exception:
+        # fallback to observed labels in the training split
+        try:
+            num_classes_local = int(len(np.unique(train_data.y.cpu().numpy())))
+        except Exception:
+            num_classes_local = NUM_CLASSES
 
-    class_weights = compute_class_weights(train_data.y).to(DEVICE)
+    model = get_model(
+        model_type=model_type,
+        num_features=train_data.x.shape[1],
+        num_classes=num_classes_local,
+        dropout=hp["dropout"],
+    ).to(DEVICE)
+
+    class_weights = compute_class_weights(train_data.y, num_classes=num_classes_local).to(DEVICE)
     criterion = nn.NLLLoss(weight=class_weights)
-    optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    optimizer = torch.optim.Adam(model.parameters(), lr=hp["lr"], weight_decay=hp["weight_decay"])
     scheduler = ReduceLROnPlateau(optimizer, mode="min", patience=LR_PATIENCE, factor=LR_FACTOR)
 
     train_loader = DataLoader([train_data], batch_size=BATCH_SIZE, shuffle=True)
@@ -191,11 +222,11 @@ def _train_torch_model(
                 break
 
     elapsed = float(time.time() - start)
-    model.load_state_dict(torch.load(best_path, map_location=DEVICE, weights_only=True))
+    model.load_state_dict(torch.load(best_path, map_location=DEVICE))
     return model, elapsed, history, best_path
 
 
-def _build_tree_model(model_type: str, seed: int):
+def _build_tree_model(model_type: str, seed: int, num_classes: int = NUM_CLASSES):
     if model_type == "rf":
         return RandomForestClassifier(
             n_estimators=300,
@@ -217,7 +248,7 @@ def _build_tree_model(model_type: str, seed: int):
             colsample_bytree=0.9,
             random_state=seed,
             objective="multi:softprob",
-            num_class=NUM_CLASSES,
+            num_class=num_classes,
             n_jobs=4,
             eval_metric="mlogloss",
         )
@@ -247,12 +278,23 @@ def _save_model_manifest(
     window_size: int,
     model_path: Path,
 ) -> None:
+    # Prefer encoder-driven class names for manifest when available
+    class_names_local = CLASS_NAMES
+    try:
+        if Path(ENCODER_PATH).exists():
+            enc = joblib.load(ENCODER_PATH)
+            names = enc.get("class_names") if isinstance(enc, dict) else None
+            if names:
+                class_names_local = names
+    except Exception:
+        pass
+
     manifest = {
         "artifact_version": ARTIFACT_VERSION,
         "model_type": model_type,
         "seed": seed,
         "num_features": num_features,
-        "class_names": CLASS_NAMES,
+        "class_names": class_names_local,
         "split_mode": split_mode,
         "window_size": window_size,
         "model_path": str(model_path),
@@ -297,7 +339,26 @@ def train_one_model(
 
     elif model_type in SKLEARN_MODEL_TYPES:
         set_seed(seed)
-        model = _build_tree_model(model_type=model_type, seed=seed)
+        # determine effective num_classes for tree models
+        num_classes_local = NUM_CLASSES
+        try:
+            if Path(ENCODER_PATH).exists():
+                enc = joblib.load(ENCODER_PATH)
+                names = enc.get("class_names") if isinstance(enc, dict) else None
+                if names:
+                    num_classes_local = len(names)
+        except Exception:
+            try:
+                combined = np.concatenate([
+                    train_data.y.cpu().numpy(),
+                    val_data.y.cpu().numpy(),
+                    test_data.y.cpu().numpy(),
+                ])
+                num_classes_local = int(len(np.unique(combined)))
+            except Exception:
+                num_classes_local = NUM_CLASSES
+
+        model = _build_tree_model(model_type=model_type, seed=seed, num_classes=num_classes_local)
 
         x_train = train_data.x.cpu().numpy()
         y_train = train_data.y.cpu().numpy()
@@ -324,9 +385,11 @@ def train_one_model(
         "window_size": window_size,
         "overall_f1": round(metrics["overall_f1"], 6),
         "bot_f1": round(metrics["bot_f1"], 6),
-        "infiltration_f1": round(metrics["infiltration_f1"], 6),
+        "webattack_f1": round(metrics["webattack_f1"], 6),
         "accuracy": round(metrics["accuracy"], 6),
         "training_time_seconds": round(train_seconds, 3),
+        "y_true": y_test.tolist(),
+        "y_pred": preds.tolist(),
     }
 
     run_path = get_run_metrics_path(

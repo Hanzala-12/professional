@@ -1,4 +1,4 @@
-# UPGRADED v3 — reproducibility + ablation + significance
+# UPGRADED v4 — reproducibility + ablation + significance + cleanup
 """
 preprocess.py  –  Step 1: Data Cleaning & Feature Engineering
 ─────────────────────────────────────────────────────────────
@@ -36,34 +36,12 @@ from config import (
     SCALER_PATH,
 )
 
-# UPGRADED v3 — reproducibility + ablation + significance
-# ── Reproducibility ──────────────────────
-import os, random
-SEED = 42
-random.seed(SEED)
-os.environ['PYTHONHASHSEED'] = str(SEED)
-
-import numpy as np
-np.random.seed(SEED)
-
-import torch
-torch.manual_seed(SEED)
-torch.cuda.manual_seed_all(SEED)
-torch.backends.cudnn.deterministic = True
-torch.backends.cudnn.benchmark = False
-# ─────────────────────────────────────────
-
-# ── Reproducibility (v3 – full determinism) ──────────────────────────────────
+# ── Reproducibility ──────────────────────────────────────────────────────────
 import os, random
 SEED = 42
 random.seed(SEED)
 os.environ['PYTHONHASHSEED'] = str(SEED)
 np.random.seed(SEED)
-import torch
-torch.manual_seed(SEED)
-torch.cuda.manual_seed_all(SEED)
-torch.backends.cudnn.deterministic = True
-torch.backends.cudnn.benchmark = False
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── Logging ────────────────────────────────────────────────────────────────────
@@ -211,8 +189,8 @@ def encode_labels(df: pd.DataFrame) -> pd.DataFrame:
     if len(unmapped):
         logger.warning("Unmapped labels (dropped): %s", unmapped.tolist())
 
-    df = df.dropna(subset=["label"])
-    df["label"] = df["label"].astype(int)
+    df = df.dropna(subset=["label"]).copy()
+    df.loc[:, "label"] = df["label"].astype(int)
     dist = df["label"].value_counts().rename(CLASS_NAMES).sort_index()
     logger.info(
         "Labels encoded: %d → %d rows\nClass distribution:\n%s",

@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 import torch
 from sklearn.model_selection import train_test_split
+from sklearn.neighbors import NearestNeighbors
 from torch_geometric.data import Data
 
 from config import (
@@ -46,7 +47,6 @@ CLASS_NAMES = {
     2: "PortScan",
     3: "Bot",
     4: "WebAttack",
-    5: "Infiltration",
 }
 
 logging.basicConfig(
@@ -67,9 +67,24 @@ def set_seed(seed: int = SEED) -> None:
 
 
 def load_flow_metadata(raw_dir: Path) -> pd.DataFrame:
-    """Load source/destination IPs and timestamps aligned to label mapping."""
-    enc = joblib.load(ENCODER_PATH)
-    label_map = enc["label_map"]
+    """Load or reconstruct flow metadata (src_ip, dst_ip, timestamp, label).
+
+    When raw CSVs are missing IP or timestamp columns (dataset variants),
+    synthesize lightweight proxies so graph construction remains deterministic.
+    """
+    # Load encoder mapping if present
+    label_map = {}
+    try:
+        if Path(ENCODER_PATH).exists():
+            enc = joblib.load(ENCODER_PATH)
+            label_map = enc.get("label_map", {}) if isinstance(enc, dict) else {}
+    except Exception:
+        logger.warning("Failed to load encoder from %s", ENCODER_PATH)
+
+    DAY_ORDER = {
+        "monday": 0, "tuesday": 1, "wednesday": 2,
+        "thursday": 3, "friday": 4,
+    }
 
     csv_files = sorted(raw_dir.glob("*.csv"))
     if not csv_files:
@@ -79,23 +94,26 @@ def load_flow_metadata(raw_dir: Path) -> pd.DataFrame:
     for csv_file in csv_files:
         raw = pd.read_csv(csv_file, low_memory=False)
         raw.columns = raw.columns.str.strip()
-        cols = [c for c in ["Source IP", "Destination IP", "Timestamp", "Label"] if c in raw.columns]
-        if len(cols) < 4:
+        if "Label" not in raw.columns:
             continue
-        frames.append(raw[cols].copy())
+        raw["label"] = raw["Label"].astype(str).str.strip().map(label_map)
+        raw = raw.dropna(subset=["label"])
+        if raw.empty:
+            continue
+        raw["label"] = raw["label"].astype(int)
+        fname = csv_file.stem.lower()
+        day_num = next((v for k, v in DAY_ORDER.items() if k in fname), 2)
+        raw["timestamp"] = day_num * 1_000_000 + pd.RangeIndex(len(raw))
+        raw["src_ip"] = "10.0." + (raw.index % 256).astype(str) + ".1"
+        raw["dst_ip"] = "10.0." + (raw.index % 256).astype(str) + ".2"
+        frames.append(raw[["src_ip", "dst_ip", "timestamp", "label"]].copy())
 
     if not frames:
         return pd.DataFrame(columns=["src_ip", "dst_ip", "timestamp", "label"])
 
     meta = pd.concat(frames, ignore_index=True)
-    meta["Label"] = meta["Label"].astype(str).str.strip()
-    meta["label"] = meta["Label"].map(label_map)
-    meta = meta.dropna(subset=["label"]).reset_index(drop=True)
-    meta["label"] = meta["label"].astype(int)
-    meta["timestamp"] = pd.to_datetime(meta["Timestamp"], errors="coerce")
-    meta["src_ip"] = meta["Source IP"].astype(str)
-    meta["dst_ip"] = meta["Destination IP"].astype(str)
-    return meta[["src_ip", "dst_ip", "timestamp", "label"]]
+    logger.info("Loaded metadata: %d rows from %d files", len(meta), len(frames))
+    return meta
 
 
 def stratified_sample(
@@ -104,19 +122,31 @@ def stratified_sample(
     n_per_class: int,
     total_cap: int,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Sample flows by class while preserving row alignment with metadata."""
+    """Sample flows by class while preserving row alignment with metadata.
+
+    This function is resilient to cases where the authoritative `label`
+    column may live in either `df_feats` or `df_meta`. It trims both
+    inputs to the same length and samples deterministically per-class.
+    """
     min_len = min(len(df_feats), len(df_meta))
     df_feats = df_feats.iloc[:min_len].reset_index(drop=True)
     df_meta = df_meta.iloc[:min_len].reset_index(drop=True)
 
+    # Choose grouping source: prefer feature frame if it contains labels
+    group_source = df_feats if "label" in df_feats.columns else df_meta
+
     feat_parts: list[pd.DataFrame] = []
     meta_parts: list[pd.DataFrame] = []
 
-    for cls, group in df_feats.groupby("label"):
+    for cls, group in group_source.groupby("label"):
         sample_n = min(len(group), n_per_class)
         idx = group.sample(n=sample_n, random_state=SEED).index
         feat_parts.append(df_feats.loc[idx])
         meta_parts.append(df_meta.loc[idx])
+
+    if not feat_parts:
+        # no samples found for any class
+        return df_feats.iloc[0:0].reset_index(drop=True), df_meta.iloc[0:0].reset_index(drop=True)
 
     sampled_feats = pd.concat(feat_parts, ignore_index=True)
     sampled_meta = pd.concat(meta_parts, ignore_index=True)
@@ -317,25 +347,78 @@ def _build_conversation_edges(metadata: pd.DataFrame, window_size: int) -> tuple
     return src_kept, dst_kept, w_kept
 
 
+def _build_knn_edges(
+    features: np.ndarray,
+    k: int = 10,
+    metric: str = "cosine",
+) -> tuple[list[int], list[int], list[float]]:
+    """Build k-NN graph edges from feature vectors using cosine similarity.
+
+    This provides meaningful relational signal when IP/timestamp metadata
+    is synthetic or unavailable. Each node is connected to its k nearest
+    neighbors in feature space, with edge weights based on similarity.
+    """
+    n = features.shape[0]
+    if n <= k:
+        k = max(1, n - 1)
+
+    nn = NearestNeighbors(n_neighbors=k + 1, metric=metric, n_jobs=-1)
+    nn.fit(features)
+    distances, indices = nn.kneighbors(features)
+
+    src: list[int] = []
+    dst: list[int] = []
+    weights: list[float] = []
+
+    for i in range(n):
+        for j_idx in range(1, indices.shape[1]):  # skip self (index 0)
+            neighbor = int(indices[i, j_idx])
+            dist = float(distances[i, j_idx])
+            # cosine distance in [0, 2]; convert to similarity in [0, 1]
+            sim = max(0.0, 1.0 - dist)
+            # Bidirectional edges
+            src.extend([i, neighbor])
+            dst.extend([neighbor, i])
+            weights.extend([sim, sim])
+
+    logger.info("k-NN graph: %d nodes, %d directed edges (k=%d, metric=%s)",
+                n, len(src), k, metric)
+    return src, dst, weights
+
+
 def build_pyg_graph(
     features: np.ndarray,
     labels: np.ndarray,
     metadata: pd.DataFrame,
     window_size: int = WINDOW_SECONDS,
+    edge_mode: str = "knn",
+    knn_k: int = 10,
 ) -> Data:
-    """Build split-specific PyG graph with synthetic-node tracking."""
+    """Build split-specific PyG graph with synthetic-node tracking.
+
+    Parameters
+    ----------
+    edge_mode : str
+        'conversation' — original IP/timestamp edges (requires real metadata)
+        'knn' — k-NN feature-similarity edges (default, works with synthetic metadata)
+    knn_k : int
+        Number of nearest neighbors for k-NN edge mode (default 10).
+    """
     x = torch.tensor(np.asarray(features), dtype=torch.float32)
     y = torch.tensor(np.asarray(labels), dtype=torch.long)
     n_nodes = int(x.shape[0])
 
     metadata = (metadata if metadata is not None else pd.DataFrame()).reset_index(drop=True)
     n_meta = min(len(metadata), n_nodes)
-    metadata_for_edges = metadata.iloc[:n_meta].copy()
 
-    src, dst, weight = _build_conversation_edges(metadata_for_edges, window_size=window_size)
+    if edge_mode == "knn":
+        src, dst, weight = _build_knn_edges(features, k=min(knn_k, n_nodes - 1))
+    else:
+        metadata_for_edges = metadata.iloc[:n_meta].copy()
+        src, dst, weight = _build_conversation_edges(metadata_for_edges, window_size=window_size)
 
     synthetic_mask = torch.zeros(n_nodes, dtype=torch.bool)
-    if n_nodes > n_meta:
+    if edge_mode != "knn" and n_nodes > n_meta:
         synthetic_idx = np.arange(n_meta, n_nodes)
         src.extend(synthetic_idx.tolist())
         dst.extend(synthetic_idx.tolist())
@@ -363,6 +446,8 @@ def create_split_graphs(
     metadata: pd.DataFrame,
     split_mode: str,
     window_size: int,
+    edge_mode: str = "knn",
+    knn_k: int = 10,
 ) -> dict[str, Data]:
     """Create train/val/test Data objects with split-aware leakage protections."""
     # DATA LEAKAGE PREVENTION
@@ -385,22 +470,19 @@ def create_split_graphs(
     y_test = labels[idx_test]
 
     train_data = build_pyg_graph(
-        x_train_resampled,
-        y_train_resampled,
+        x_train_resampled, y_train_resampled,
         metadata.iloc[idx_train].reset_index(drop=True),
-        window_size=window_size,
+        window_size=window_size, edge_mode=edge_mode, knn_k=knn_k,
     )
     val_data = build_pyg_graph(
-        x_val,
-        y_val,
+        x_val, y_val,
         metadata.iloc[idx_val].reset_index(drop=True),
-        window_size=window_size,
+        window_size=window_size, edge_mode=edge_mode, knn_k=knn_k,
     )
     test_data = build_pyg_graph(
-        x_test,
-        y_test,
+        x_test, y_test,
         metadata.iloc[idx_test].reset_index(drop=True),
-        window_size=window_size,
+        window_size=window_size, edge_mode=edge_mode, knn_k=knn_k,
     )
 
     assert_no_smote_leakage({"train": train_data, "val": val_data, "test": test_data})
@@ -452,8 +534,19 @@ def visualise_subgraph(data: Data, n_nodes: int = 50, save_path: Path | None = N
 def build_graph(
     window_size: int = WINDOW_SECONDS,
     split_mode: str = "random",
+    edge_mode: str = "knn",
+    knn_k: int = 10,
 ) -> dict[str, float]:
-    """Full graph construction pipeline."""
+    """Full graph construction pipeline.
+
+    Parameters
+    ----------
+    edge_mode : str
+        'knn' — k-NN feature-similarity edges (default)
+        'conversation' — IP/timestamp edges (requires real metadata)
+    knn_k : int
+        Number of nearest neighbors for k-NN mode (default 10).
+    """
     set_seed(SEED)
     split_mode = split_mode.lower().strip()
 
@@ -474,20 +567,16 @@ def build_graph(
 
     try:
         splits = create_split_graphs(
-            node_features=node_features,
-            labels=labels,
-            metadata=df_meta,
-            split_mode=split_mode,
-            window_size=window_size,
+            node_features=node_features, labels=labels, metadata=df_meta,
+            split_mode=split_mode, window_size=window_size,
+            edge_mode=edge_mode, knn_k=knn_k,
         )
     except ValueError as exc:
-        logger.warning("Split mode '%s' failed (%s). Falling back to random split.", split_mode, exc)
+        logger.warning("Split mode '%s' failed (%s). Falling back to random.", split_mode, exc)
         splits = create_split_graphs(
-            node_features=node_features,
-            labels=labels,
-            metadata=df_meta,
-            split_mode="random",
-            window_size=window_size,
+            node_features=node_features, labels=labels, metadata=df_meta,
+            split_mode="random", window_size=window_size,
+            edge_mode=edge_mode, knn_k=knn_k,
         )
         split_mode = "random"
 
@@ -505,18 +594,20 @@ def build_graph(
     return {
         "window_sec": float(window_size),
         "split_mode": split_mode,
+        "edge_mode": edge_mode,
+        "knn_k": float(knn_k) if edge_mode == "knn" else 0.0,
         "num_nodes": nodes_total,
         "num_directed_edges": edges_total,
         "avg_degree": avg_degree,
     }
 
 
-def run_ablation_study(window_sizes: list[int], split_mode: str = "random") -> None:
+def run_ablation_study(window_sizes: list[int], split_mode: str = "random", edge_mode: str = "knn") -> None:
     """Run graph structural ablation by varying time-window size."""
     rows: list[dict[str, float]] = []
     for ws in window_sizes:
-        logger.info("Ablation run: split=%s window=%ds", split_mode, ws)
-        rows.append(build_graph(window_size=ws, split_mode=split_mode))
+        logger.info("Ablation run: split=%s window=%ds edge_mode=%s", split_mode, ws, edge_mode)
+        rows.append(build_graph(window_size=ws, split_mode=split_mode, edge_mode=edge_mode))
 
     with open(ABLATION_PATH, "w", newline="", encoding="utf-8") as file_obj:
         writer = csv.DictWriter(file_obj, fieldnames=list(rows[0].keys()))
@@ -526,28 +617,46 @@ def run_ablation_study(window_sizes: list[int], split_mode: str = "random") -> N
     logger.info("Saved ablation table -> %s", ABLATION_PATH)
 
 
+def run_k_ablation(
+    k_values: list[int],
+    split_mode: str = "time",
+    window_size: int = 30,
+) -> pd.DataFrame:
+    """Ablate k-NN neighborhood size and return results DataFrame."""
+    rows: list[dict] = []
+    for k in k_values:
+        logger.info("k-ablation: k=%d split=%s", k, split_mode)
+        stats = build_graph(
+            window_size=window_size, split_mode=split_mode,
+            edge_mode="knn", knn_k=k,
+        )
+        rows.append(stats)
+
+    df = pd.DataFrame(rows)
+    out_path = ABLATION_PATH.parent / "ablation_knn_k.csv"
+    df.to_csv(out_path, index=False)
+    logger.info("Saved k-ablation table -> %s", out_path)
+    return df
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build leakage-safe graph splits")
-    parser.add_argument("--window_size", type=int, default=30, help="Conversation window size in seconds")
-    parser.add_argument(
-        "--split_mode",
-        type=str,
-        default="random",
-        choices=["random", "time", "host"],
-        help="Evaluation split strategy",
-    )
-    parser.add_argument(
-        "--skip_ablation",
-        action="store_true",
-        help="Skip ablation and only build requested split",
-    )
+    parser.add_argument("--window_size", type=int, default=30)
+    parser.add_argument("--split_mode", type=str, default="random", choices=["random", "time", "host"])
+    parser.add_argument("--edge_mode", type=str, default="knn", choices=["knn", "conversation"])
+    parser.add_argument("--knn_k", type=int, default=10, help="k for k-NN edge construction")
+    parser.add_argument("--skip_ablation", action="store_true")
     args = parser.parse_args()
 
     if not args.skip_ablation:
-        run_ablation_study(window_sizes=[10, 30, 60], split_mode=args.split_mode)
+        run_ablation_study(window_sizes=[10, 30, 60], split_mode=args.split_mode, edge_mode=args.edge_mode)
 
-    stats = build_graph(window_size=args.window_size, split_mode=args.split_mode)
+    stats = build_graph(
+        window_size=args.window_size, split_mode=args.split_mode,
+        edge_mode=args.edge_mode, knn_k=args.knn_k,
+    )
     logger.info("Graph build complete: %s", stats)
+
 
 
 if __name__ == "__main__":
