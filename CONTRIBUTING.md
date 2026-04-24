@@ -9,8 +9,8 @@ Thank you for your interest in contributing! This document provides guidelines f
 1. **Fork the repository** on GitHub
 2. **Clone your fork** locally:
    ```bash
-   git clone https://github.com/yourusername/encrypted-traffic-gnn.git
-   cd encrypted-traffic-gnn
+   git clone https://github.com/Hanzala-12/encrypted-traffic-malware-classification-gnn.git
+   cd encrypted-traffic-malware-classification-gnn
    ```
 3. **Set up development environment:**
    ```bash
@@ -234,7 +234,7 @@ python run_all.py --dataset unsw_nb15 --model all --seeds 42 43 44 45 46
 
 - **GitHub Discussions:** For general questions and discussions
 - **GitHub Issues:** For bug reports and feature requests
-- **Email:** your.email@example.com for private inquiries
+- **Email:** yaqoobhanzala@gmail.com for private inquiries
 
 ---
 
@@ -244,4 +244,4 @@ By contributing, you agree that your contributions will be licensed under the MI
 
 ---
 
-Thank you for contributing! 🎉
+Thank you for contributing! 

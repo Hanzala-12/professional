@@ -123,8 +123,8 @@ Isolated flows (conversations of size 1) receive self-loops so GAT can still cla
 ### 1. Clone and Setup Environment
 
 ```bash
-git clone https://github.com/yourusername/encrypted-traffic-gnn.git
-cd encrypted-traffic-gnn
+git clone https://github.com/Hanzala-12/encrypted-traffic-malware-classification-gnn.git
+cd encrypted-traffic-malware-classification-gnn
 
 # Create virtual environment
 python -m venv venv
@@ -494,11 +494,11 @@ If you use this code or methodology in your research, please cite:
 @misc{gnn-ids-2026,
   title  = {Encrypted Network Traffic Classification with Graph Neural Networks:
             A Rigorous Benchmark under Temporal Evaluation},
-  author = {[Your Name]},
+  author = {Hanzala Yaqoob},
   year   = {2026},
   note   = {UNSW-NB15 + CIC-IDS2017, conversation-graph GAT vs E-GraphSAGE,
             time-based split, inductive NeighborLoader evaluation, 7-model comparison},
-  url    = {https://github.com/yourusername/encrypted-traffic-gnn}
+  url    = {https://github.com/Hanzala-12/encrypted-traffic-malware-classification-gnn}
 }
 ```
 
@@ -552,8 +552,8 @@ Contributions are welcome! Please:
 
 For questions, issues, or collaboration opportunities:
 
-- **GitHub Issues:** [https://github.com/yourusername/encrypted-traffic-gnn/issues](https://github.com/yourusername/encrypted-traffic-gnn/issues)
-- **Email:** your.email@example.com
+- **GitHub Issues:** [https://github.com/Hanzala-12/encrypted-traffic-malware-classification-gnn/issues](https://github.com/Hanzala-12/encrypted-traffic-malware-classification-gnn/issues)
+- **Email:** yaqoobhanzala@gmail.com
 
 ---
 
