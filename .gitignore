@@ -9,9 +9,7 @@ __pycache__/
 .Python
 
 # Data files (too large for git)
-data/raw/
-data/processed/
-data/splits/
+data/
 *.pt
 *.csv
 *.pcap

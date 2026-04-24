@@ -6,27 +6,38 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+Set-Location $projectRoot
+
+$pythonCandidates = @(
+  (Join-Path $projectRoot "venv\Scripts\python.exe"),
+  (Join-Path $projectRoot ".venv\Scripts\python.exe")
+)
+$pythonExe = $pythonCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $pythonExe) {
+  throw "No project-local venv found. Create one at venv or .venv before running reproduce.ps1."
+}
+
+$env:KAGGLEHUB_CACHE = Join-Path $projectRoot ".cache\kagglehub"
+New-Item -ItemType Directory -Path $env:KAGGLEHUB_CACHE -Force | Out-Null
+
+Write-Host "[reproduce] using python: $pythonExe"
+Write-Host "[reproduce] KAGGLEHUB_CACHE=$env:KAGGLEHUB_CACHE"
+
 Write-Host "[reproduce] installing dependencies"
-python -m pip install --upgrade pip
-pip install -r requirements.lock.txt
+& $pythonExe -m pip install --upgrade pip
+& $pythonExe -m pip install -r requirements.lock.txt
+
+$seedArgs = $Seeds -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
 
 $rawFiles = Get-ChildItem -Path data/raw -Filter *.csv -ErrorAction SilentlyContinue
 if (-not $rawFiles) {
   Write-Host "[reproduce] no raw CIC-IDS2017 files found. Running smoke test."
-  pytest tests/test_integration_pipeline.py
+  & $pythonExe -m pytest tests/test_integration_pipeline.py
   exit 0
 }
 
-Write-Host "[reproduce] step 1/4 preprocess"
-python src/preprocess.py
-
-Write-Host "[reproduce] step 2/4 graph build"
-python src/graph_builder.py --split_mode $SplitMode --window_size $WindowSize --skip_ablation
-
-Write-Host "[reproduce] step 3/4 multi-seed suite"
-python src/run_experiments.py --models gnn,mlp,rf,xgboost,lightgbm,cnn1d,tabtransformer --seeds $Seeds --split_mode $SplitMode --window_size $WindowSize
-
-Write-Host "[reproduce] step 4/4 evaluation"
-python src/evaluate.py --model_type all --seed 42 --split_mode $SplitMode --window_size $WindowSize
+Write-Host "[reproduce] running single-command pipeline"
+& $pythonExe run_all.py --dataset cicids2017 --model all --seeds $seedArgs --split_mode $SplitMode --eval_mode transductive --window_size $WindowSize --max_epochs 60 --kagglehub_cache $env:KAGGLEHUB_CACHE
 
 Write-Host "[reproduce] complete"

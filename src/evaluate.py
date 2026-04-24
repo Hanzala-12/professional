@@ -13,6 +13,7 @@ from pathlib import Path
 
 import joblib
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -21,28 +22,27 @@ import torch
 from sklearn.manifold import TSNE
 from sklearn.metrics import accuracy_score, classification_report, f1_score
 from torch_geometric.data import Data
-from torch_geometric.loader import DataLoader
+from torch_geometric.loader import DataLoader, NeighborLoader
 from torch_geometric.utils import subgraph
 
 from config import (
     ALL_MODEL_TYPES,
-    CLASS_NAMES,
     METRICS_PATH,
-    NUM_CLASSES,
-    ENCODER_PATH,
     PLOTS_DIR,
     RUNS_DIR,
     SIGNIFICANCE_PATH,
     SKLEARN_MODEL_TYPES,
     TORCH_MODEL_TYPES,
+    get_dataset_config,
     get_model_path,
     get_split_paths,
 )
 from model import get_model
+from train import build_inductive_context_graph
 
 SEED = 42
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-# CLASS_NAMES imported from config — single source of truth (5 classes)
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -76,25 +76,28 @@ def _safe_ttest(a: list[float], b: list[float]) -> float | None:
         return None
 
 
-def _load_model(model_type: str, num_features: int, seed: int):
+def _normalize_class_names(class_names: list[str] | dict[int, str]) -> list[str]:
+    if isinstance(class_names, dict):
+        return [str(class_names[k]) for k in sorted(class_names.keys())]
+    return [str(name) for name in class_names]
+
+
+def _class_index_by_token(class_names: list[str], token: str, default: int) -> int:
+    token = token.lower()
+    for idx, name in enumerate(class_names):
+        if token in str(name).lower():
+            return idx
+    return default
+
+
+def _load_model(model_type: str, num_features: int, num_classes: int, seed: int):
     model_path = get_model_path(model_type=model_type, seed=seed)
     if not model_path.exists():
         raise FileNotFoundError(f"Model artifact not found: {model_path}")
 
     if model_type in TORCH_MODEL_TYPES:
-        # Derive num_classes from encoder if present, otherwise fall back to config
-        num_classes_local = NUM_CLASSES
-        try:
-            if Path(ENCODER_PATH).exists():
-                enc = joblib.load(ENCODER_PATH)
-                names = enc.get("class_names") if isinstance(enc, dict) else None
-                if names:
-                    num_classes_local = len(names)
-        except Exception:
-            pass
-
-        model = get_model(model_type=model_type, num_features=num_features, num_classes=num_classes_local)
-        model.load_state_dict(torch.load(model_path, map_location=DEVICE))
+        model = get_model(model_type=model_type, num_features=num_features, num_classes=num_classes)
+        model.load_state_dict(torch.load(model_path, map_location=DEVICE, weights_only=True))
         model.to(DEVICE)
         model.eval()
         return model
@@ -105,87 +108,80 @@ def _load_model(model_type: str, num_features: int, seed: int):
     raise ValueError(f"Unsupported model_type '{model_type}'")
 
 
-def _predict(model_type: str, model, data: Data) -> tuple[np.ndarray, np.ndarray | None]:
-    y_true = data.y.cpu().numpy()
-
-    if model_type in TORCH_MODEL_TYPES:
-        loader = DataLoader([data], batch_size=len(data.x), shuffle=False)
-        with torch.no_grad():
-            for batch in loader:
-                batch = batch.to(DEVICE)
-                logits = model(batch.x, batch.edge_index, edge_weight=getattr(batch, "edge_weight", None))
-                probs = torch.exp(logits).cpu().numpy()
-                preds = np.argmax(probs, axis=1)
-                return preds, probs
-
-    x = data.x.cpu().numpy()
-    preds = model.predict(x)
-    probs = model.predict_proba(x) if hasattr(model, "predict_proba") else None
-    return preds, probs
+def _predict_fullgraph_torch(model, data: Data) -> np.ndarray:
+    loader = DataLoader([data], batch_size=len(data.x), shuffle=False)
+    with torch.no_grad():
+        for batch in loader:
+            batch = batch.to(DEVICE)
+            logits = model(batch.x, batch.edge_index, edge_weight=getattr(batch, "edge_weight", None))
+            return logits.argmax(dim=1).cpu().numpy()
+    return np.asarray([], dtype=np.int64)
 
 
-def _compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
-    # Prefer authoritative class names from the preprocessing encoder if available
-    class_names = None
-    try:
-        if Path(ENCODER_PATH).exists():
-            enc = joblib.load(ENCODER_PATH)
-            class_names = enc.get("class_names", None) if isinstance(enc, dict) else None
-    except Exception:
-        class_names = None
+def _predict_inductive_torch(model, context_graph: Data, input_mask: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+    loader = NeighborLoader(
+        context_graph,
+        num_neighbors=[10, 5],
+        input_nodes=input_mask,
+        batch_size=512,
+        shuffle=False,
+    )
+    preds: list[np.ndarray] = []
+    trues: list[np.ndarray] = []
 
-    if class_names is None:
-        class_names = CLASS_NAMES
+    with torch.no_grad():
+        for batch in loader:
+            batch = batch.to(DEVICE)
+            n_seed = int(batch.batch_size)
+            logits = model(batch.x, batch.edge_index, edge_weight=getattr(batch, "edge_weight", None))
+            preds.append(logits[:n_seed].argmax(dim=1).cpu().numpy())
+            trues.append(batch.y[:n_seed].cpu().numpy())
 
-    def _name_for(idx):
-        try:
-            if isinstance(class_names, dict):
-                return class_names.get(int(idx), f"cls_{idx}")
-            return class_names[int(idx)]
-        except Exception:
-            return f"cls_{idx}"
+    if not preds:
+        return np.asarray([], dtype=np.int64), np.asarray([], dtype=np.int64)
+    return np.concatenate(trues), np.concatenate(preds)
 
-    active_labels = sorted(set(y_true) | set(y_pred))
-    active_names = [_name_for(i) for i in active_labels]
+
+def _compute_metrics(y_true: np.ndarray, y_pred: np.ndarray, class_names: list[str]) -> dict:
+    active_labels = sorted(set(y_true.tolist()) | set(y_pred.tolist()))
+    active_names = [class_names[i] if i < len(class_names) else f"cls_{i}" for i in active_labels]
     report = classification_report(
-        y_true, y_pred, labels=active_labels,
-        target_names=active_names, output_dict=True, zero_division=0,
+        y_true,
+        y_pred,
+        labels=active_labels,
+        target_names=active_names,
+        output_dict=True,
+        zero_division=0,
     )
 
-    # Determine bot/web indices robustly from class names
-    bot_idx = None
-    web_idx = None
-    if isinstance(class_names, dict):
-        for k, v in class_names.items():
-            name = str(v).lower()
-            if "bot" in name and bot_idx is None:
-                bot_idx = int(k)
-            if "web" in name and web_idx is None:
-                web_idx = int(k)
-    else:
-        for k, v in enumerate(class_names):
-            name = str(v).lower()
-            if "bot" in name and bot_idx is None:
-                bot_idx = int(k)
-            if "web" in name and web_idx is None:
-                web_idx = int(k)
-
-    bot_idx = 3 if bot_idx is None else bot_idx
-    web_idx = 4 if web_idx is None else web_idx
+    bot_idx = _class_index_by_token(class_names, "bot", default=3)
+    web_idx = _class_index_by_token(class_names, "web", default=4)
 
     return {
         "accuracy": float(accuracy_score(y_true, y_pred)),
         "overall_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
         "bot_f1": float(f1_score(y_true == bot_idx, y_pred == bot_idx, average="binary", zero_division=0)),
-        "webattack_f1": float(f1_score(y_true == web_idx, y_pred == web_idx, average="binary", zero_division=0)),
+        "webattack_f1": float(
+            f1_score(y_true == web_idx, y_pred == web_idx, average="binary", zero_division=0)
+        ),
         "report": report,
     }
 
 
-def save_metrics_block(model_type: str, split_mode: str, window_size: int, metrics: dict) -> None:
+def save_metrics_block(
+    model_type: str,
+    dataset: str,
+    eval_mode: str,
+    split_mode: str,
+    window_size: int,
+    metrics: dict,
+) -> None:
     lines = [
         "=" * 72,
-        f"Model: {model_type.upper()} | split_mode={split_mode} | window={window_size}",
+        (
+            f"Model: {model_type.upper()} | dataset={dataset} | eval_mode={eval_mode} "
+            f"| split_mode={split_mode} | window={window_size}"
+        ),
         "=" * 72,
         f"Accuracy            : {metrics['accuracy']:.4f}",
         f"Macro F1            : {metrics['overall_f1']:.4f}",
@@ -200,11 +196,11 @@ def save_metrics_block(model_type: str, split_mode: str, window_size: int, metri
 def plot_tsne_embeddings(
     model,
     data: Data,
+    class_names: list[str],
     device: torch.device,
     n_samples: int = 500,
     save_path: Path | None = None,
 ) -> None:
-    """Extract node embeddings and visualize with t-SNE on a valid relabeled subgraph."""
     if not hasattr(model, "get_embeddings"):
         logger.warning("Model lacks get_embeddings(); skipping t-SNE")
         return
@@ -221,11 +217,7 @@ def plot_tsne_embeddings(
         return_edge_mask=True,
     )
 
-    sub_data = Data(
-        x=data.x[subset_idx],
-        edge_index=sub_edge_index,
-        y=data.y[subset_idx],
-    )
+    sub_data = Data(x=data.x[subset_idx], edge_index=sub_edge_index, y=data.y[subset_idx])
     if getattr(data, "edge_weight", None) is not None:
         sub_data.edge_weight = data.edge_weight[edge_mask]
 
@@ -234,13 +226,11 @@ def plot_tsne_embeddings(
         embeddings = model.get_embeddings(sub_data).cpu().numpy()
 
     coords = TSNE(n_components=2, random_state=SEED, perplexity=30, max_iter=1000).fit_transform(embeddings)
-
     labels_np = sub_data.y.cpu().numpy()
-    # Use a dynamic colormap to handle any number of classes
-    cmap = plt.cm.get_cmap("tab10", len(CLASS_NAMES))
+    cmap = plt.cm.get_cmap("tab10", max(2, len(class_names)))
 
     fig, ax = plt.subplots(figsize=(10, 8))
-    for idx, name in enumerate(CLASS_NAMES):
+    for idx, name in enumerate(class_names):
         mask = labels_np == idx
         if np.any(mask):
             ax.scatter(coords[mask, 0], coords[mask, 1], color=cmap(idx), label=name, alpha=0.65, s=20)
@@ -256,27 +246,84 @@ def plot_tsne_embeddings(
 def evaluate_one_model(
     model_type: str,
     seed: int,
-    split_mode: str,
-    window_size: int,
-    tsne_samples: int,
+    dataset: str = "unsw_nb15",
+    eval_mode: str = "inductive",
+    split_mode: str = "time",
+    window_size: int = 30,
+    tsne_samples: int = 500,
 ) -> dict:
-    split_paths = get_split_paths(window_size=window_size, split_mode=split_mode)
-    test_data = torch.load(split_paths["test"])
-    model = _load_model(model_type=model_type, num_features=int(test_data.x.shape[1]), seed=seed)
+    cfg = get_dataset_config(dataset)
+    class_names = _normalize_class_names(cfg["class_names"])
+    num_classes = int(cfg["num_classes"])
 
-    y_true = test_data.y.cpu().numpy()
-    y_pred, _ = _predict(model_type=model_type, model=model, data=test_data)
+    if eval_mode == "inductive":
+        graph_path = cfg["unified_graph_path"]
+        if graph_path is None or not Path(graph_path).exists():
+            raise FileNotFoundError(
+                f"Unified graph not found: {graph_path}. "
+                f"Run graph_builder first for dataset={dataset}."
+            )
+        full_graph = torch.load(graph_path, weights_only=False)
+        model = _load_model(
+            model_type=model_type,
+            num_features=int(full_graph.x.shape[1]),
+            num_classes=num_classes,
+            seed=seed,
+        )
 
-    metrics = _compute_metrics(y_true, y_pred)
-    save_metrics_block(model_type=model_type, split_mode=split_mode, window_size=window_size, metrics=metrics)
+        if model_type in TORCH_MODEL_TYPES:
+            test_context = build_inductive_context_graph(full_graph, target_mask=full_graph.test_mask)
+            y_true, y_pred = _predict_inductive_torch(model, test_context, test_context.test_mask)
+            tsne_data = test_context
+        else:
+            x_test = full_graph.x[full_graph.test_mask].cpu().numpy()
+            y_true = full_graph.y[full_graph.test_mask].cpu().numpy()
+            y_pred = model.predict(x_test)
+            tsne_data = None
 
-    if model_type == "gnn":
-        plot_tsne_embeddings(model=model, data=test_data, device=DEVICE, n_samples=tsne_samples)
+    else:
+        split_paths = get_split_paths(window_size=window_size, split_mode=split_mode)
+        test_data = torch.load(split_paths["test"], weights_only=False)
+        model = _load_model(
+            model_type=model_type,
+            num_features=int(test_data.x.shape[1]),
+            num_classes=num_classes,
+            seed=seed,
+        )
+
+        y_true = test_data.y.cpu().numpy()
+        if model_type in TORCH_MODEL_TYPES:
+            y_pred = _predict_fullgraph_torch(model, test_data)
+            tsne_data = test_data
+        else:
+            y_pred = model.predict(test_data.x.cpu().numpy())
+            tsne_data = None
+
+    metrics = _compute_metrics(y_true, y_pred, class_names=class_names)
+    save_metrics_block(
+        model_type=model_type,
+        dataset=dataset,
+        eval_mode=eval_mode,
+        split_mode=split_mode,
+        window_size=window_size,
+        metrics=metrics,
+    )
+
+    if model_type in {"gnn", "egraphsage"} and tsne_data is not None:
+        plot_tsne_embeddings(
+            model=model,
+            data=tsne_data,
+            class_names=class_names,
+            device=DEVICE,
+            n_samples=tsne_samples,
+        )
 
     logger.info(
-        "Eval complete model=%s seed=%d split=%s window=%d f1=%.4f",
+        "Eval complete model=%s seed=%d dataset=%s eval_mode=%s split=%s window=%d f1=%.4f",
         model_type,
         seed,
+        dataset,
+        eval_mode,
         split_mode,
         window_size,
         metrics["overall_f1"],
@@ -284,7 +331,11 @@ def evaluate_one_model(
     return metrics
 
 
-def generate_significance_report(split_mode: str, window_size: int) -> dict[str, dict[str, dict[str, float]]]:
+def generate_significance_report(
+    split_mode: str,
+    window_size: int,
+    dataset: str | None = None,
+) -> dict[str, dict[str, dict[str, float]]]:
     run_files = sorted(glob.glob(str(RUNS_DIR / f"*_seed*_{split_mode}_w{window_size}.json")))
     if not run_files:
         logger.warning("No run files found for split=%s window=%d", split_mode, window_size)
@@ -294,7 +345,17 @@ def generate_significance_report(split_mode: str, window_size: int) -> dict[str,
     for path in run_files:
         with open(path, encoding="utf-8") as file_obj:
             row = json.load(file_obj)
+
+        if dataset is not None:
+            row_dataset = row.get("dataset")
+            if row_dataset is not None and row_dataset != dataset:
+                continue
+
         grouped.setdefault(row["model"], []).append(row)
+
+    if not grouped:
+        logger.warning("No run files matched dataset=%s split=%s window=%d", dataset, split_mode, window_size)
+        return {}
 
     metric_keys = ["overall_f1", "bot_f1", "webattack_f1", "accuracy"]
     summary: dict[str, dict[str, dict[str, float]]] = {}
@@ -302,9 +363,10 @@ def generate_significance_report(split_mode: str, window_size: int) -> dict[str,
     lines = [
         "STATISTICAL SIGNIFICANCE REPORT",
         "=" * 72,
+        f"Dataset filter: {dataset if dataset is not None else 'all'}",
         f"Split mode: {split_mode}",
         f"Window size: {window_size}",
-        f"Runs loaded: {len(run_files)}",
+        f"Runs loaded: {sum(len(v) for v in grouped.values())}",
         "",
     ]
 
@@ -337,13 +399,22 @@ def generate_significance_report(split_mode: str, window_size: int) -> dict[str,
     if "gnn" in grouped:
         lines.append("GNN vs Baseline significance (Welch t-test, when available):")
         lines.append("-" * 72)
-        gnn_values = {metric: [float(item[metric]) for item in grouped["gnn"] if item.get(metric) is not None] for metric in metric_keys}
+        gnn_values = {
+            metric: [float(item[metric]) for item in grouped["gnn"] if item.get(metric) is not None]
+            for metric in metric_keys
+        }
         for baseline in [m for m in grouped.keys() if m != "gnn"]:
             lines.append(f"Baseline: {baseline}")
             for metric in metric_keys:
-                p_value = _safe_ttest(gnn_values[metric], [float(item[metric]) for item in grouped[baseline] if item.get(metric) is not None])
+                baseline_values = [
+                    float(item[metric]) for item in grouped[baseline] if item.get(metric) is not None
+                ]
+                p_value = _safe_ttest(gnn_values[metric], baseline_values)
                 if p_value is None:
-                    lines.append(f"  {metric:<18} p-value: unavailable (need >=2 seeds per model and scipy)")
+                    lines.append(
+                        f"  {metric:<18} p-value: unavailable "
+                        "(need >=2 seeds per model and scipy)"
+                    )
                 else:
                     lines.append(f"  {metric:<18} p-value: {p_value:.6f}")
             lines.append("")
@@ -352,7 +423,6 @@ def generate_significance_report(split_mode: str, window_size: int) -> dict[str,
     with open(SIGNIFICANCE_PATH, "w", encoding="utf-8") as file_obj:
         file_obj.write(report_text)
 
-    # also persist machine-readable summary for README ingestion
     flat_rows: list[dict] = []
     for model_name, model_metrics in summary.items():
         for metric_name, stats in model_metrics.items():
@@ -374,10 +444,12 @@ def main() -> None:
         help="Model to evaluate",
     )
     parser.add_argument("--seed", type=int, default=SEED, help="Checkpoint seed")
+    parser.add_argument("--dataset", type=str, default="unsw_nb15", choices=["unsw_nb15", "cicids2017"])
+    parser.add_argument("--eval_mode", type=str, default="inductive", choices=["inductive", "transductive"])
     parser.add_argument(
         "--split_mode",
         type=str,
-        default="random",
+        default="time",
         choices=["random", "time", "host"],
         help="Evaluation split strategy",
     )
@@ -394,6 +466,8 @@ def main() -> None:
                 evaluate_one_model(
                     model_type=model_type,
                     seed=args.seed,
+                    dataset=args.dataset,
+                    eval_mode=args.eval_mode,
                     split_mode=args.split_mode,
                     window_size=args.window_size,
                     tsne_samples=args.tsne_samples,
@@ -401,7 +475,11 @@ def main() -> None:
             except FileNotFoundError:
                 logger.warning("Skipping %s because checkpoint is missing", model_type)
 
-    generate_significance_report(split_mode=args.split_mode, window_size=args.window_size)
+    generate_significance_report(
+        split_mode=args.split_mode,
+        window_size=args.window_size,
+        dataset=args.dataset,
+    )
 
 
 if __name__ == "__main__":

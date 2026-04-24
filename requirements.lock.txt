@@ -21,6 +21,7 @@ matplotlib==3.9.2
 seaborn==0.13.2
 networkx==3.3
 tqdm==4.67.1
+kagglehub==1.0.0
 
 # Inference API
 fastapi==0.115.6

@@ -1,6 +1,10 @@
 """
 train.py
-Training pipeline for graph and tabular baselines with multi-seed metrics artifacts.
+Training pipeline for graph and tabular baselines.
+
+Two training modes:
+  transductive (legacy CIC-IDS2017 split files)
+  inductive   (UNSW unified graph + NeighborLoader)
 """
 
 from __future__ import annotations
@@ -15,25 +19,19 @@ import joblib
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, f1_score
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch_geometric.data import Data
-from torch_geometric.loader import DataLoader
+from torch_geometric.loader import DataLoader, NeighborLoader
 
 from config import (
     ALL_MODEL_TYPES,
     ARTIFACT_VERSION,
-    CLASS_NAMES,
-    FEATURE_NAMES_PATH,
-    ENCODER_PATH,
-    MODELS_DIR,
-    NUM_CLASSES,
-    PLOTS_DIR,
-    RESULTS_DIR,
-    RUNS_DIR,
     SKLEARN_MODEL_TYPES,
     TORCH_MODEL_TYPES,
+    get_dataset_config,
     get_model_manifest_path,
     get_model_path,
     get_run_metrics_path,
@@ -46,21 +44,22 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 MAX_EPOCHS_DEFAULT = 60
 BATCH_SIZE = 1024
+NEIGHBOR_BATCH_SIZE = 512
 LR = 1e-3
 WEIGHT_DECAY = 1e-4
 EARLY_STOPPING_PATIENCE = 8
 LR_PATIENCE = 4
 LR_FACTOR = 0.5
+DEFAULT_NEIGHBORS = [10, 5]
 
-# Per-model hyperparameters — TabTransformer needs lower LR to avoid early collapse
 MODEL_HYPERPARAMS: dict[str, dict] = {
-    "gnn":            {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.3},
-    "mlp":            {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.3},
-    "cnn1d":          {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.2},
+    "gnn": {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.3},
+    "egraphsage": {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.3},
+    "mlp": {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.3},
+    "cnn1d": {"lr": 1e-3, "weight_decay": 1e-4, "dropout": 0.2},
     "tabtransformer": {"lr": 3e-4, "weight_decay": 5e-5, "dropout": 0.2},
 }
 
-# CLASS_NAMES imported from config — single source of truth (5 classes, Infiltration excluded)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -68,6 +67,20 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+
+
+class FocalLoss(nn.Module):
+    """Focal loss for imbalanced multi-class classification."""
+
+    def __init__(self, alpha: torch.Tensor, gamma: float = 2.0) -> None:
+        super().__init__()
+        self.register_buffer("alpha", alpha)
+        self.gamma = gamma
+
+    def forward(self, inputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        ce = F.nll_loss(inputs, targets, weight=self.alpha, reduction="none")  # type: ignore[arg-type]
+        pt = torch.exp(-ce)
+        return (((1.0 - pt) ** self.gamma) * ce).mean()
 
 
 def set_seed(seed: int) -> None:
@@ -78,13 +91,23 @@ def set_seed(seed: int) -> None:
     torch.backends.cudnn.benchmark = False
 
 
-def compute_class_weights(y: torch.Tensor, num_classes: int = NUM_CLASSES) -> torch.Tensor:
-    counts = torch.bincount(y, minlength=num_classes).float().clamp(min=1.0)
-    weights = 1.0 / counts
-    return weights / weights.sum()
+def _normalize_class_names(class_names: list[str] | dict[int, str]) -> list[str]:
+    if isinstance(class_names, dict):
+        return [str(class_names[k]) for k in sorted(class_names.keys())]
+    return [str(name) for name in class_names]
 
 
-def binary_class_f1(y_true: np.ndarray, y_pred: np.ndarray, class_idx: int) -> float:
+def _class_index_by_token(class_names: list[str], token: str, default: int) -> int:
+    token = token.lower()
+    for idx, name in enumerate(class_names):
+        if token in str(name).lower():
+            return idx
+    return default
+
+
+def _binary_class_f1(y_true: np.ndarray, y_pred: np.ndarray, class_idx: int) -> float:
+    if class_idx < 0:
+        return 0.0
     if class_idx not in np.unique(y_true):
         return 0.0
     return float(
@@ -92,32 +115,92 @@ def binary_class_f1(y_true: np.ndarray, y_pred: np.ndarray, class_idx: int) -> f
     )
 
 
-def summarize_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
-    # Robustly find indices for specific classes from CLASS_NAMES
-    bot_idx = next((i for i, name in enumerate(CLASS_NAMES) if "bot" in name.lower()), 3)
-    web_idx = next((i for i, name in enumerate(CLASS_NAMES) if "web" in name.lower()), 4)
-
+def summarize_metrics(y_true: np.ndarray, y_pred: np.ndarray, class_names: list[str]) -> dict[str, float]:
+    bot_idx = _class_index_by_token(class_names, "bot", default=3)
+    web_idx = _class_index_by_token(class_names, "web", default=4)
     return {
         "accuracy": float(accuracy_score(y_true, y_pred)),
         "overall_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
-        "bot_f1": binary_class_f1(y_true, y_pred, class_idx=bot_idx),
-        "webattack_f1": binary_class_f1(y_true, y_pred, class_idx=web_idx),
+        "bot_f1": _binary_class_f1(y_true, y_pred, class_idx=bot_idx),
+        "webattack_f1": _binary_class_f1(y_true, y_pred, class_idx=web_idx),
     }
 
 
 def load_splits(window_size: int, split_mode: str) -> tuple[Data, Data, Data]:
     split_paths = get_split_paths(window_size=window_size, split_mode=split_mode)
-    train_data = torch.load(split_paths["train"])
-    val_data = torch.load(split_paths["val"])
-    test_data = torch.load(split_paths["test"])
+    train_data = torch.load(split_paths["train"], weights_only=False)
+    val_data = torch.load(split_paths["val"], weights_only=False)
+    test_data = torch.load(split_paths["test"], weights_only=False)
     return train_data, val_data, test_data
 
 
-def _evaluate_torch_model(model: nn.Module, data: Data, criterion: nn.Module | None = None) -> tuple[float, np.ndarray]:
+def load_unified_graph(dataset: str = "unsw_nb15") -> Data:
+    cfg = get_dataset_config(dataset)
+    graph_path = cfg["unified_graph_path"]
+    if graph_path is None or not Path(graph_path).exists():
+        raise FileNotFoundError(
+            f"Unified graph not found: {graph_path}\n"
+            f"Run: python src/graph_builder.py --dataset {dataset} --split_mode time"
+        )
+    return torch.load(graph_path, weights_only=False)
+
+
+def build_inductive_context_graph(graph: Data, target_mask: torch.Tensor | None = None) -> Data:
+    """Build leakage-safe context graph for inductive training/evaluation.
+
+    Rules:
+    - Keep train<->train edges always.
+    - If target_mask is provided, keep train<->target edges.
+    - Drop target<->target edges except explicit self-loops.
+    - Drop all edges touching val/test nodes not in target_mask.
+    """
+    if not hasattr(graph, "train_mask"):
+        raise ValueError("Unified graph must include train_mask")
+
+    train_mask = graph.train_mask.bool()
+    src = graph.edge_index[0]
+    dst = graph.edge_index[1]
+
+    src_train = train_mask[src]
+    dst_train = train_mask[dst]
+    keep = src_train & dst_train
+
+    if target_mask is not None:
+        target_mask = target_mask.bool()
+        src_target = target_mask[src]
+        dst_target = target_mask[dst]
+        keep |= (src_train & dst_target) | (src_target & dst_train)
+        keep |= src_target & dst_target & (src == dst)
+
+    filtered_edge_index = graph.edge_index[:, keep]
+    context = Data(x=graph.x, y=graph.y, edge_index=filtered_edge_index)
+
+    if getattr(graph, "edge_weight", None) is not None:
+        context.edge_weight = graph.edge_weight[keep]
+
+    for mask_name in ["train_mask", "val_mask", "test_mask"]:
+        if hasattr(graph, mask_name):
+            setattr(context, mask_name, getattr(graph, mask_name))
+
+    return context
+
+
+def _make_focal_criterion(y_train: torch.Tensor, num_classes: int) -> FocalLoss:
+    counts = torch.bincount(y_train, minlength=num_classes).float().clamp(min=1.0)
+    alpha = 1.0 / counts
+    alpha = alpha / alpha.sum()
+    return FocalLoss(alpha=alpha.to(DEVICE), gamma=2.0)
+
+
+def _evaluate_torch_fullgraph(
+    model: nn.Module,
+    data: Data,
+    criterion: nn.Module | None = None,
+) -> tuple[float, np.ndarray]:
     loader = DataLoader([data], batch_size=BATCH_SIZE, shuffle=False)
     model.eval()
-    losses = []
-    preds = []
+    losses: list[float] = []
+    preds: list[np.ndarray] = []
     with torch.no_grad():
         for batch in loader:
             batch = batch.to(DEVICE)
@@ -125,43 +208,173 @@ def _evaluate_torch_model(model: nn.Module, data: Data, criterion: nn.Module | N
             if criterion is not None:
                 losses.append(float(criterion(logits, batch.y).item()))
             preds.append(logits.argmax(dim=1).cpu().numpy())
+
     loss_value = float(np.mean(losses)) if losses else 0.0
     pred = np.concatenate(preds, axis=0)
     return loss_value, pred
 
 
-def _train_torch_model(
+def _evaluate_inductive(
+    model: nn.Module,
+    context_graph: Data,
+    input_mask: torch.Tensor,
+    criterion: nn.Module | None = None,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    loader = NeighborLoader(
+        context_graph,
+        num_neighbors=DEFAULT_NEIGHBORS,
+        input_nodes=input_mask,
+        batch_size=NEIGHBOR_BATCH_SIZE,
+        shuffle=False,
+    )
+    model.eval()
+    all_preds: list[np.ndarray] = []
+    all_trues: list[np.ndarray] = []
+    losses: list[float] = []
+
+    with torch.no_grad():
+        for batch in loader:
+            batch = batch.to(DEVICE)
+            n_seed = int(batch.batch_size)
+            logits = model(batch.x, batch.edge_index, edge_weight=getattr(batch, "edge_weight", None))
+            logits_seed = logits[:n_seed]
+            y_seed = batch.y[:n_seed]
+
+            if criterion is not None:
+                losses.append(float(criterion(logits_seed, y_seed).item()))
+
+            all_preds.append(logits_seed.argmax(dim=1).cpu().numpy())
+            all_trues.append(y_seed.cpu().numpy())
+
+    if not all_preds:
+        return 0.0, np.asarray([], dtype=np.int64), np.asarray([], dtype=np.int64)
+
+    return (
+        float(np.mean(losses)) if losses else 0.0,
+        np.concatenate(all_preds),
+        np.concatenate(all_trues),
+    )
+
+
+def _train_torch_inductive(
     model_type: str,
-    train_data: Data,
-    val_data: Data,
+    graph: Data,
+    num_classes: int,
     seed: int,
     max_epochs: int,
 ) -> tuple[nn.Module, float, dict[str, list[float]], Path]:
     set_seed(seed)
     hp = MODEL_HYPERPARAMS.get(model_type, {"lr": LR, "weight_decay": WEIGHT_DECAY, "dropout": 0.3})
-    # Prefer encoder-driven class count when available; otherwise fall back to config
-    num_classes_local = NUM_CLASSES
-    try:
-        if Path(ENCODER_PATH).exists():
-            enc = joblib.load(ENCODER_PATH)
-            names = enc.get("class_names") if isinstance(enc, dict) else None
-            if names:
-                num_classes_local = len(names)
-    except Exception:
-        # fallback to observed labels in the training split
-        try:
-            num_classes_local = int(len(np.unique(train_data.y.cpu().numpy())))
-        except Exception:
-            num_classes_local = NUM_CLASSES
 
     model = get_model(
         model_type=model_type,
-        num_features=train_data.x.shape[1],
-        num_classes=num_classes_local,
+        num_features=int(graph.x.shape[1]),
+        num_classes=num_classes,
         dropout=hp["dropout"],
     ).to(DEVICE)
 
-    class_weights = compute_class_weights(train_data.y, num_classes=num_classes_local).to(DEVICE)
+    train_context = build_inductive_context_graph(graph, target_mask=None)
+    val_context = build_inductive_context_graph(graph, target_mask=graph.val_mask)
+
+    y_train = graph.y[graph.train_mask]
+    criterion = _make_focal_criterion(y_train, num_classes)
+    optimizer = torch.optim.Adam(model.parameters(), lr=hp["lr"], weight_decay=hp["weight_decay"])
+    scheduler = ReduceLROnPlateau(optimizer, mode="min", patience=LR_PATIENCE, factor=LR_FACTOR)
+
+    train_loader = NeighborLoader(
+        train_context,
+        num_neighbors=DEFAULT_NEIGHBORS,
+        input_nodes=train_context.train_mask,
+        batch_size=NEIGHBOR_BATCH_SIZE,
+        shuffle=True,
+    )
+
+    best_val_loss = float("inf")
+    patience_count = 0
+    best_path = get_model_path(model_type=model_type, seed=seed)
+    history: dict[str, list[float]] = {"train_loss": [], "val_loss": [], "val_f1": [], "val_acc": []}
+
+    start = time.time()
+    for epoch in range(1, max_epochs + 1):
+        model.train()
+        train_losses: list[float] = []
+
+        for batch in train_loader:
+            batch = batch.to(DEVICE)
+            n_seed = int(batch.batch_size)
+
+            optimizer.zero_grad()
+            logits = model(batch.x, batch.edge_index, edge_weight=getattr(batch, "edge_weight", None))
+            loss = criterion(logits[:n_seed], batch.y[:n_seed])
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            train_losses.append(float(loss.item()))
+
+        val_loss, val_pred, val_true = _evaluate_inductive(
+            model=model,
+            context_graph=val_context,
+            input_mask=val_context.val_mask,
+            criterion=criterion,
+        )
+        scheduler.step(val_loss)
+
+        val_f1 = float(f1_score(val_true, val_pred, average="macro", zero_division=0)) if len(val_true) else 0.0
+        val_acc = float(accuracy_score(val_true, val_pred)) if len(val_true) else 0.0
+        tr_loss = float(np.mean(train_losses)) if train_losses else 0.0
+
+        history["train_loss"].append(tr_loss)
+        history["val_loss"].append(val_loss)
+        history["val_f1"].append(val_f1)
+        history["val_acc"].append(val_acc)
+
+        logger.info(
+            "[%s][seed=%d] epoch=%d train_loss=%.4f val_loss=%.4f val_f1=%.4f",
+            model_type,
+            seed,
+            epoch,
+            tr_loss,
+            val_loss,
+            val_f1,
+        )
+
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            patience_count = 0
+            torch.save(model.state_dict(), best_path)
+        else:
+            patience_count += 1
+            if patience_count >= EARLY_STOPPING_PATIENCE:
+                logger.info("[%s][seed=%d] early stopping at epoch %d", model_type, seed, epoch)
+                break
+
+    elapsed = float(time.time() - start)
+    model.load_state_dict(torch.load(best_path, map_location=DEVICE, weights_only=True))
+    return model, elapsed, history, best_path
+
+
+def _train_torch_transductive(
+    model_type: str,
+    train_data: Data,
+    val_data: Data,
+    num_classes: int,
+    seed: int,
+    max_epochs: int,
+) -> tuple[nn.Module, float, dict[str, list[float]], Path]:
+    set_seed(seed)
+    hp = MODEL_HYPERPARAMS.get(model_type, {"lr": LR, "weight_decay": WEIGHT_DECAY, "dropout": 0.3})
+
+    model = get_model(
+        model_type=model_type,
+        num_features=int(train_data.x.shape[1]),
+        num_classes=num_classes,
+        dropout=hp["dropout"],
+    ).to(DEVICE)
+
+    class_counts = torch.bincount(train_data.y, minlength=num_classes).float().clamp(min=1.0)
+    class_weights = (1.0 / class_counts).to(DEVICE)
+    class_weights = class_weights / class_weights.sum()
+
     criterion = nn.NLLLoss(weight=class_weights)
     optimizer = torch.optim.Adam(model.parameters(), lr=hp["lr"], weight_decay=hp["weight_decay"])
     scheduler = ReduceLROnPlateau(optimizer, mode="min", patience=LR_PATIENCE, factor=LR_FACTOR)
@@ -169,20 +382,15 @@ def _train_torch_model(
     train_loader = DataLoader([train_data], batch_size=BATCH_SIZE, shuffle=True)
 
     best_val_loss = float("inf")
-    patience = 0
+    patience_count = 0
     best_path = get_model_path(model_type=model_type, seed=seed)
-
-    history: dict[str, list[float]] = {
-        "train_loss": [],
-        "val_loss": [],
-        "val_f1": [],
-        "val_acc": [],
-    }
+    history: dict[str, list[float]] = {"train_loss": [], "val_loss": [], "val_f1": [], "val_acc": []}
 
     start = time.time()
     for epoch in range(1, max_epochs + 1):
         model.train()
         train_losses: list[float] = []
+
         for batch in train_loader:
             batch = batch.to(DEVICE)
             optimizer.zero_grad()
@@ -193,17 +401,17 @@ def _train_torch_model(
             optimizer.step()
             train_losses.append(float(loss.item()))
 
-        val_loss, val_pred = _evaluate_torch_model(model, val_data, criterion=criterion)
+        val_loss, val_pred = _evaluate_torch_fullgraph(model=model, data=val_data, criterion=criterion)
         val_true = val_data.y.cpu().numpy()
-        val_metrics = summarize_metrics(val_true, val_pred)
-
+        val_f1 = float(f1_score(val_true, val_pred, average="macro", zero_division=0))
+        val_acc = float(accuracy_score(val_true, val_pred))
         scheduler.step(val_loss)
 
         tr_loss = float(np.mean(train_losses)) if train_losses else 0.0
         history["train_loss"].append(tr_loss)
         history["val_loss"].append(val_loss)
-        history["val_f1"].append(val_metrics["overall_f1"])
-        history["val_acc"].append(val_metrics["accuracy"])
+        history["val_f1"].append(val_f1)
+        history["val_acc"].append(val_acc)
 
         logger.info(
             "[%s][seed=%d] epoch=%d train_loss=%.4f val_loss=%.4f val_f1=%.4f",
@@ -212,25 +420,25 @@ def _train_torch_model(
             epoch,
             tr_loss,
             val_loss,
-            val_metrics["overall_f1"],
+            val_f1,
         )
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
-            patience = 0
+            patience_count = 0
             torch.save(model.state_dict(), best_path)
         else:
-            patience += 1
-            if patience >= EARLY_STOPPING_PATIENCE:
+            patience_count += 1
+            if patience_count >= EARLY_STOPPING_PATIENCE:
                 logger.info("[%s][seed=%d] early stopping at epoch %d", model_type, seed, epoch)
                 break
 
     elapsed = float(time.time() - start)
-    model.load_state_dict(torch.load(best_path, map_location=DEVICE))
+    model.load_state_dict(torch.load(best_path, map_location=DEVICE, weights_only=True))
     return model, elapsed, history, best_path
 
 
-def _build_tree_model(model_type: str, seed: int, num_classes: int = NUM_CLASSES):
+def _build_tree_model(model_type: str, seed: int, num_classes: int):
     if model_type == "rf":
         return RandomForestClassifier(
             n_estimators=300,
@@ -277,32 +485,27 @@ def _build_tree_model(model_type: str, seed: int, num_classes: int = NUM_CLASSES
 def _save_model_manifest(
     model_type: str,
     seed: int,
+    dataset: str,
+    eval_mode: str,
     num_features: int,
+    class_names: list[str],
     split_mode: str,
     window_size: int,
     model_path: Path,
 ) -> None:
-    # Prefer encoder-driven class names for manifest when available
-    class_names_local = CLASS_NAMES
-    try:
-        if Path(ENCODER_PATH).exists():
-            enc = joblib.load(ENCODER_PATH)
-            names = enc.get("class_names") if isinstance(enc, dict) else None
-            if names:
-                class_names_local = names
-    except Exception:
-        pass
-
+    cfg = get_dataset_config(dataset)
     manifest = {
         "artifact_version": ARTIFACT_VERSION,
         "model_type": model_type,
         "seed": seed,
+        "dataset": dataset,
+        "eval_mode": eval_mode,
         "num_features": num_features,
-        "class_names": class_names_local,
+        "class_names": class_names,
         "split_mode": split_mode,
         "window_size": window_size,
         "model_path": str(model_path),
-        "feature_names_path": str(FEATURE_NAMES_PATH),
+        "feature_names_path": str(cfg["feature_names_path"]),
     }
     manifest_path = get_model_manifest_path(model_type=model_type, seed=seed)
     with open(manifest_path, "w", encoding="utf-8") as file_obj:
@@ -312,79 +515,110 @@ def _save_model_manifest(
 def train_one_model(
     model_type: str,
     seed: int,
-    split_mode: str,
-    window_size: int,
+    dataset: str = "unsw_nb15",
+    eval_mode: str = "inductive",
+    split_mode: str = "time",
+    window_size: int = 30,
     max_epochs: int = MAX_EPOCHS_DEFAULT,
 ) -> dict:
     """Train one model and persist run metrics for significance analysis."""
-    train_data, val_data, test_data = load_splits(window_size=window_size, split_mode=split_mode)
-    num_features = int(train_data.x.shape[1])
-
     logger.info(
-        "Training model=%s seed=%d split_mode=%s window=%d",
+        "Training model=%s seed=%d dataset=%s eval_mode=%s split_mode=%s",
         model_type,
         seed,
+        dataset,
+        eval_mode,
         split_mode,
-        window_size,
     )
 
-    if model_type in TORCH_MODEL_TYPES:
-        model, train_seconds, history, model_path = _train_torch_model(
-            model_type=model_type,
-            train_data=train_data,
-            val_data=val_data,
-            seed=seed,
-            max_epochs=max_epochs,
-        )
-        _, preds = _evaluate_torch_model(model, test_data, criterion=None)
+    model_type = model_type.lower().strip()
+    cfg = get_dataset_config(dataset)
+    class_names = _normalize_class_names(cfg["class_names"])
+    num_classes = int(cfg["num_classes"])
 
-        hist_path = RESULTS_DIR / f"train_history_{model_type}_seed{seed}_{split_mode}_w{window_size}.joblib"
-        joblib.dump(history, hist_path)
+    train_seconds = 0.0
+    history: dict[str, list[float]] = {"train_loss": [], "val_loss": [], "val_f1": [], "val_acc": []}
 
-    elif model_type in SKLEARN_MODEL_TYPES:
-        set_seed(seed)
-        # determine effective num_classes for tree models
-        num_classes_local = NUM_CLASSES
-        try:
-            if Path(ENCODER_PATH).exists():
-                enc = joblib.load(ENCODER_PATH)
-                names = enc.get("class_names") if isinstance(enc, dict) else None
-                if names:
-                    num_classes_local = len(names)
-        except Exception:
-            try:
-                combined = np.concatenate([
-                    train_data.y.cpu().numpy(),
-                    val_data.y.cpu().numpy(),
-                    test_data.y.cpu().numpy(),
-                ])
-                num_classes_local = int(len(np.unique(combined)))
-            except Exception:
-                num_classes_local = NUM_CLASSES
+    if eval_mode == "inductive":
+        graph = load_unified_graph(dataset)
+        num_features = int(graph.x.shape[1])
 
-        model = _build_tree_model(model_type=model_type, seed=seed, num_classes=num_classes_local)
+        if model_type in TORCH_MODEL_TYPES:
+            model, train_seconds, history, model_path = _train_torch_inductive(
+                model_type=model_type,
+                graph=graph,
+                num_classes=num_classes,
+                seed=seed,
+                max_epochs=max_epochs,
+            )
+            test_context = build_inductive_context_graph(graph, target_mask=graph.test_mask)
+            _, preds, y_test = _evaluate_inductive(
+                model=model,
+                context_graph=test_context,
+                input_mask=test_context.test_mask,
+                criterion=None,
+            )
+        elif model_type in SKLEARN_MODEL_TYPES:
+            set_seed(seed)
+            model = _build_tree_model(model_type=model_type, seed=seed, num_classes=num_classes)
 
-        x_train = train_data.x.cpu().numpy()
-        y_train = train_data.y.cpu().numpy()
-        x_test = test_data.x.cpu().numpy()
+            x_train = graph.x[graph.train_mask].cpu().numpy()
+            y_train = graph.y[graph.train_mask].cpu().numpy()
+            x_test = graph.x[graph.test_mask].cpu().numpy()
+            y_test = graph.y[graph.test_mask].cpu().numpy()
 
-        start = time.time()
-        model.fit(x_train, y_train)
-        train_seconds = float(time.time() - start)
-        preds = model.predict(x_test)
+            start = time.time()
+            model.fit(x_train, y_train)
+            train_seconds = float(time.time() - start)
+            preds = model.predict(x_test)
 
-        model_path = get_model_path(model_type=model_type, seed=seed)
-        joblib.dump(model, model_path)
+            model_path = get_model_path(model_type=model_type, seed=seed)
+            joblib.dump(model, model_path)
+        else:
+            raise ValueError(f"Unsupported model_type '{model_type}'")
 
+    elif eval_mode == "transductive":
+        train_data, val_data, test_data = load_splits(window_size=window_size, split_mode=split_mode)
+        num_features = int(train_data.x.shape[1])
+
+        if model_type in TORCH_MODEL_TYPES:
+            model, train_seconds, history, model_path = _train_torch_transductive(
+                model_type=model_type,
+                train_data=train_data,
+                val_data=val_data,
+                num_classes=num_classes,
+                seed=seed,
+                max_epochs=max_epochs,
+            )
+            _, preds = _evaluate_torch_fullgraph(model=model, data=test_data, criterion=None)
+            y_test = test_data.y.cpu().numpy()
+        elif model_type in SKLEARN_MODEL_TYPES:
+            set_seed(seed)
+            model = _build_tree_model(model_type=model_type, seed=seed, num_classes=num_classes)
+            x_train = train_data.x.cpu().numpy()
+            y_train = train_data.y.cpu().numpy()
+            x_test = test_data.x.cpu().numpy()
+            y_test = test_data.y.cpu().numpy()
+
+            start = time.time()
+            model.fit(x_train, y_train)
+            train_seconds = float(time.time() - start)
+            preds = model.predict(x_test)
+
+            model_path = get_model_path(model_type=model_type, seed=seed)
+            joblib.dump(model, model_path)
+        else:
+            raise ValueError(f"Unsupported model_type '{model_type}'")
     else:
-        raise ValueError(f"Unsupported model_type '{model_type}'")
+        raise ValueError("eval_mode must be one of: inductive, transductive")
 
-    y_test = test_data.y.cpu().numpy()
-    metrics = summarize_metrics(y_test, preds)
+    metrics = summarize_metrics(y_test, preds, class_names=class_names)
     run_metrics = {
         "artifact_version": ARTIFACT_VERSION,
         "model": model_type,
         "seed": seed,
+        "dataset": dataset,
+        "eval_mode": eval_mode,
         "split_mode": split_mode,
         "window_size": window_size,
         "overall_f1": round(metrics["overall_f1"], 6),
@@ -405,10 +639,17 @@ def train_one_model(
     with open(run_path, "w", encoding="utf-8") as file_obj:
         json.dump(run_metrics, file_obj, indent=2)
 
+    if history["train_loss"]:
+        hist_path = Path("results") / f"train_history_{model_type}_seed{seed}_{dataset}_{eval_mode}_{split_mode}.joblib"
+        joblib.dump(history, hist_path)
+
     _save_model_manifest(
         model_type=model_type,
         seed=seed,
+        dataset=dataset,
+        eval_mode=eval_mode,
         num_features=num_features,
+        class_names=class_names,
         split_mode=split_mode,
         window_size=window_size,
         model_path=model_path,
@@ -432,29 +673,14 @@ def parse_seeds(seed: int, seeds_arg: str | None) -> list[int]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train models for encrypted traffic classification")
-    parser.add_argument(
-        "--model_type",
-        type=str,
-        default="gnn",
-        choices=["all", *ALL_MODEL_TYPES],
-        help="Model to train. Use 'all' for the full baseline set.",
-    )
-    parser.add_argument("--seed", type=int, default=SEED, help="Single seed value")
-    parser.add_argument(
-        "--seeds",
-        type=str,
-        default=None,
-        help="Comma-separated seed list (example: 42,43,44,45,46)",
-    )
-    parser.add_argument(
-        "--split_mode",
-        type=str,
-        default="random",
-        choices=["random", "time", "host"],
-        help="Evaluation split strategy",
-    )
-    parser.add_argument("--window_size", type=int, default=30, help="Graph edge window in seconds")
-    parser.add_argument("--max_epochs", type=int, default=MAX_EPOCHS_DEFAULT, help="Max epochs for torch models")
+    parser.add_argument("--model_type", type=str, default="gnn", choices=["all", *ALL_MODEL_TYPES])
+    parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--seeds", type=str, default=None)
+    parser.add_argument("--dataset", type=str, default="unsw_nb15", choices=["unsw_nb15", "cicids2017"])
+    parser.add_argument("--eval_mode", type=str, default="inductive", choices=["inductive", "transductive"])
+    parser.add_argument("--split_mode", type=str, default="time", choices=["random", "time", "host"])
+    parser.add_argument("--window_size", type=int, default=30)
+    parser.add_argument("--max_epochs", type=int, default=MAX_EPOCHS_DEFAULT)
     args = parser.parse_args()
 
     model_types = list(ALL_MODEL_TYPES) if args.model_type == "all" else [args.model_type]
@@ -468,6 +694,8 @@ def main() -> None:
                     train_one_model(
                         model_type=model_type,
                         seed=seed,
+                        dataset=args.dataset,
+                        eval_mode=args.eval_mode,
                         split_mode=args.split_mode,
                         window_size=args.window_size,
                         max_epochs=args.max_epochs,

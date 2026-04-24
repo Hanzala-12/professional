@@ -45,6 +45,20 @@ def main() -> None:
         choices=["random", "time", "host"],
         help="Evaluation split strategy",
     )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="unsw_nb15",
+        choices=["unsw_nb15", "cicids2017"],
+        help="Dataset to train/evaluate on",
+    )
+    parser.add_argument(
+        "--eval_mode",
+        type=str,
+        default="inductive",
+        choices=["inductive", "transductive"],
+        help="Evaluation protocol",
+    )
     parser.add_argument("--window_size", type=int, default=30)
     parser.add_argument("--max_epochs", type=int, default=60)
     args = parser.parse_args()
@@ -60,6 +74,8 @@ def main() -> None:
                 train_one_model(
                     model_type=model_type,
                     seed=seed,
+                    dataset=args.dataset,
+                    eval_mode=args.eval_mode,
                     split_mode=args.split_mode,
                     window_size=args.window_size,
                     max_epochs=args.max_epochs,
@@ -67,7 +83,11 @@ def main() -> None:
             except Exception as exc:
                 logger.warning("Skipping model=%s seed=%d because %s", model_type, seed, exc)
 
-    generate_significance_report(split_mode=args.split_mode, window_size=args.window_size)
+    generate_significance_report(
+        split_mode=args.split_mode,
+        window_size=args.window_size,
+        dataset=args.dataset,
+    )
     logger.info("Experiment suite complete")
 
 

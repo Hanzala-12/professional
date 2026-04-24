@@ -12,6 +12,23 @@ Network flows are modelled as a graph where nodes are flows and edges connect fl
 
 > **Note:** `venv/`, `data/`, split artifacts, and model checkpoints are git-ignored. Keep only source and lightweight configs in version control.
 
+## Current Pipeline (TODO Baseline)
+
+The active implementation now includes:
+
+- UNSW-NB15 preprocessing in `src/preprocess_unsw.py`
+- Real conversation graph construction in `src/graph_builder.py` via `(srcip, dstip, dsport, proto)` keys
+- Inductive training/evaluation using `NeighborLoader` (no test-to-test message passing)
+- `FocalLoss` for class imbalance in GNN training
+- E-GraphSAGE baseline in `src/model.py`
+- Single-command orchestrator in `run_all.py`
+
+Quick run:
+
+```bash
+python run_all.py --dataset unsw_nb15 --model all --seeds 42 43 44 45 46 --split_mode time --eval_mode inductive
+```
+
 ---
 
 ## Dataset
@@ -109,14 +126,35 @@ pip install -r requirements.lock.txt
 ### Dataset
 
 The project uses the **CIC-IDS2017** dataset. You need to download it and place the CSV files in the correct location.
+To keep all downloads inside this repository (no C: user cache), use a project-local
+Kaggle cache path and dataset output directory.
 
 **Option 1: Download from Kaggle**
 ```python
+import os
 import kagglehub
-data_path = kagglehub.dataset_download("mdalamintalukder/cicids2017")
-# The data will be downloaded to your cache directory
-# Move contents to: data/raw/MachineLearningCVE/
+
+os.environ["KAGGLEHUB_CACHE"] = ".cache/kagglehub"
+data_path = kagglehub.dataset_download(
+  "mdalamintalukder/cicids2017",
+  output_dir="data/raw",
+)
+# CSVs should end up under data/raw/...
 ```
+
+**UNSW-NB15 (used by the default pipeline)**
+```python
+import os
+import kagglehub
+
+os.environ["KAGGLEHUB_CACHE"] = ".cache/kagglehub"
+unsw_path = kagglehub.dataset_download(
+  "mrwellsdavid/unsw-nb15",
+  output_dir="data/raw_unsw",
+)
+```
+
+`python run_all.py --dataset unsw_nb15 ...` now forwards this same project-local cache/output behavior via `src/preprocess_unsw.py`.
 
 **Option 2: Manual download**
 1. Download CIC-IDS2017 from the original source or Kaggle

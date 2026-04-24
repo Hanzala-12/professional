@@ -1,5 +1,8 @@
 """
 Central project configuration and filesystem paths.
+Supports two datasets:
+  cicids2017  — CIC-IDS 2017 (Kaggle; no real IPs/timestamps; legacy)
+  unsw_nb15   — UNSW-NB15 (real IPs, real timestamps, real conversation graph)
 """
 
 from pathlib import Path
@@ -7,21 +10,45 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 ARTIFACT_VERSION = "v1"
+
+# ── CIC-IDS2017 (legacy) ─────────────────────────────────────────────────────
 NUM_CLASSES = 5  # Infiltration excluded (n=36, insufficient for evaluation)
 CLASS_NAMES = ["BENIGN", "DoS/DDoS", "PortScan", "Bot", "WebAttack"]
+
+# ── UNSW-NB15 (10 classes: Normal + 9 attack families) ───────────────────────
+UNSW_NUM_CLASSES = 10
+UNSW_CLASS_NAMES = [
+    "Normal", "Fuzzers", "Analysis", "Backdoors", "DoS",
+    "Exploits", "Generic", "Reconnaissance", "Shellcode", "Worms",
+]
+
+SUPPORTED_DATASETS = ("cicids2017", "unsw_nb15")
 SUPPORTED_SPLIT_MODES = ("random", "time", "host")
 SKLEARN_MODEL_TYPES = {"rf", "xgboost", "lightgbm"}
-TORCH_MODEL_TYPES = {"gnn", "mlp", "cnn1d", "tabtransformer"}
+TORCH_MODEL_TYPES = {"gnn", "egraphsage", "mlp", "cnn1d", "tabtransformer"}
 ALL_MODEL_TYPES = tuple(sorted(SKLEARN_MODEL_TYPES | TORCH_MODEL_TYPES))
 
-# Data paths
+# ── CIC-IDS2017 data paths (legacy) ─────────────────────────────────────────
 RAW_DATA_DIR = ROOT / "data" / "raw"
 PROCESSED_DATA_DIR = ROOT / "data" / "processed"
 SPLITS_DIR = ROOT / "data" / "splits"
 FLOW_METADATA_PATH = PROCESSED_DATA_DIR / "flow_metadata.csv"
 CLEAN_FLOWS_PATH = PROCESSED_DATA_DIR / "clean_flows.csv"
+SCALER_PATH = PROCESSED_DATA_DIR / "scaler.joblib"
+ENCODER_PATH = PROCESSED_DATA_DIR / "label_encoder.joblib"
+FEATURE_NAMES_PATH = PROCESSED_DATA_DIR / "feature_names.joblib"
 
-# Result and artifact paths
+# ── UNSW-NB15 data paths ─────────────────────────────────────────────────────
+RAW_DATA_DIR_UNSW = ROOT / "data" / "raw_unsw"
+PROCESSED_DATA_DIR_UNSW = ROOT / "data" / "processed_unsw"
+CLEAN_FLOWS_UNSW_PATH = PROCESSED_DATA_DIR_UNSW / "clean_flows_unsw.csv"
+SCALER_UNSW_PATH = PROCESSED_DATA_DIR_UNSW / "scaler_unsw.joblib"
+ENCODER_UNSW_PATH = PROCESSED_DATA_DIR_UNSW / "encoder_unsw.joblib"
+FEATURE_NAMES_UNSW_PATH = PROCESSED_DATA_DIR_UNSW / "feature_names_unsw.joblib"
+# Unified graph = single Data object with train/val/test masks
+UNIFIED_GRAPH_UNSW_PATH = SPLITS_DIR / "unsw_unified_graph_time.pt"
+
+# ── Shared result paths ───────────────────────────────────────────────────────
 RESULTS_DIR = ROOT / "results"
 MODELS_DIR = RESULTS_DIR / "models"
 RUNS_DIR = RESULTS_DIR / "runs"
@@ -29,11 +56,6 @@ PLOTS_DIR = RESULTS_DIR / "plots"
 METRICS_PATH = RESULTS_DIR / "metrics.txt"
 SIGNIFICANCE_PATH = RESULTS_DIR / "significance_report.txt"
 ABLATION_PATH = RESULTS_DIR / "ablation_window_sizes.csv"
-
-# Preprocessing artifacts
-SCALER_PATH = PROCESSED_DATA_DIR / "scaler.joblib"
-ENCODER_PATH = PROCESSED_DATA_DIR / "label_encoder.joblib"
-FEATURE_NAMES_PATH = PROCESSED_DATA_DIR / "feature_names.joblib"
 
 
 def _validate_split_mode(split_mode: str) -> str:
@@ -92,9 +114,43 @@ def get_run_metrics_path(
 for directory in [
     RAW_DATA_DIR,
     PROCESSED_DATA_DIR,
+    RAW_DATA_DIR_UNSW,
+    PROCESSED_DATA_DIR_UNSW,
     SPLITS_DIR,
     MODELS_DIR,
     RUNS_DIR,
     PLOTS_DIR,
 ]:
     directory.mkdir(parents=True, exist_ok=True)
+
+
+def get_dataset_config(dataset: str) -> dict:
+    """Return dataset-specific constants as a single dict.
+
+    Parameters
+    ----------
+    dataset : str
+        'cicids2017' or 'unsw_nb15'
+    """
+    dataset = dataset.lower().strip()
+    if dataset == "unsw_nb15":
+        return {
+            "num_classes": UNSW_NUM_CLASSES,
+            "class_names": UNSW_CLASS_NAMES,
+            "clean_flows_path": CLEAN_FLOWS_UNSW_PATH,
+            "scaler_path": SCALER_UNSW_PATH,
+            "encoder_path": ENCODER_UNSW_PATH,
+            "feature_names_path": FEATURE_NAMES_UNSW_PATH,
+            "unified_graph_path": UNIFIED_GRAPH_UNSW_PATH,
+        }
+    if dataset == "cicids2017":
+        return {
+            "num_classes": NUM_CLASSES,
+            "class_names": CLASS_NAMES,
+            "clean_flows_path": CLEAN_FLOWS_PATH,
+            "scaler_path": SCALER_PATH,
+            "encoder_path": ENCODER_PATH,
+            "feature_names_path": FEATURE_NAMES_PATH,
+            "unified_graph_path": None,
+        }
+    raise ValueError(f"Unknown dataset '{dataset}'. Choose: {SUPPORTED_DATASETS}")

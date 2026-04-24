@@ -1,5 +1,13 @@
 """
 Model definitions for graph and tabular baselines.
+
+Models
+------
+TrafficGNN     : 3-layer GAT with MLP head (proposed model)
+EGraphSAGE     : GraphSAGE baseline — Chang & Branco (2021)
+BaselineMLP    : 3-layer feedforward (no graph)
+CNN1DBaseline  : 1D-CNN over tabular vectors
+TabTransformerBaseline : Transformer for tabular data
 """
 
 from __future__ import annotations
@@ -8,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.data import Data
-from torch_geometric.nn import BatchNorm, GATConv
+from torch_geometric.nn import BatchNorm, GATConv, SAGEConv
 
 
 class TrafficGNN(nn.Module):
@@ -89,6 +97,58 @@ class TrafficGNN(nn.Module):
         x = self.bn3(x)
         x = F.elu(x)
         return x
+
+
+class EGraphSAGE(nn.Module):
+    """E-GraphSAGE: GraphSAGE for network intrusion detection.
+
+    Reference: Chang & Branco (2021) — "Graph-based solutions with residuals
+    for intrusion detection with limited labeled training data."
+
+    This is the standard prior-work GNN baseline this project compares against.
+    Architecture follows the original: two SAGEConv layers with ReLU and dropout.
+    """
+
+    def __init__(
+        self,
+        num_features: int,
+        num_classes: int = 5,
+        hidden: int = 256,
+        dropout: float = 0.3,
+    ) -> None:
+        super().__init__()
+        self.dropout = dropout
+        self.conv1 = SAGEConv(num_features, hidden)
+        self.bn1   = nn.BatchNorm1d(hidden)
+        self.conv2 = SAGEConv(hidden, hidden // 2)
+        self.bn2   = nn.BatchNorm1d(hidden // 2)
+        self.head  = nn.Linear(hidden // 2, num_classes)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        edge_index: torch.Tensor,
+        edge_weight: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # SAGEConv does not use edge_weight; arg kept for API compatibility
+        x = self.conv1(x, edge_index)
+        x = self.bn1(x)
+        x = F.relu(x)
+        x = F.dropout(x, p=self.dropout, training=self.training)
+        x = self.conv2(x, edge_index)
+        x = self.bn2(x)
+        x = F.relu(x)
+        x = F.dropout(x, p=self.dropout, training=self.training)
+        return F.log_softmax(self.head(x), dim=1)
+
+    def get_embeddings(self, data: Data) -> torch.Tensor:
+        """Return penultimate embeddings (after conv2) for t-SNE."""
+        x = self.conv1(data.x, data.edge_index)
+        x = self.bn1(x)
+        x = F.relu(x)
+        x = self.conv2(x, data.edge_index)
+        x = self.bn2(x)
+        return F.relu(x)
 
 
 class BaselineMLP(nn.Module):
@@ -214,6 +274,8 @@ def get_model(
     model_type = model_type.lower().strip()
     if model_type == "gnn":
         return TrafficGNN(num_features=num_features, num_classes=num_classes, dropout=dropout)
+    if model_type == "egraphsage":
+        return EGraphSAGE(num_features=num_features, num_classes=num_classes, dropout=dropout)
     if model_type == "mlp":
         return BaselineMLP(num_features=num_features, num_classes=num_classes, dropout=dropout)
     if model_type == "cnn1d":
@@ -221,9 +283,7 @@ def get_model(
     if model_type == "tabtransformer":
         return TabTransformerBaseline(num_features=num_features, num_classes=num_classes, dropout=dropout)
     raise ValueError(
-        "Unknown model_type '{model_type}'. Supported: gnn, mlp, cnn1d, tabtransformer".format(
-            model_type=model_type
-        )
+        f"Unknown model_type '{model_type}'. Supported: gnn, egraphsage, mlp, cnn1d, tabtransformer"
     )
 
 
