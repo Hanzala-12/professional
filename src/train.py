@@ -438,6 +438,54 @@ def _train_torch_transductive(
     return model, elapsed, history, best_path
 
 
+def _apply_smote_train_only(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply SMOTE to training data ONLY.
+
+    Val and test splits are NEVER passed to this function.
+    This is a hard invariant: synthetic samples must not contaminate evaluation.
+
+    If imbalanced-learn is not installed or a class has fewer than 2 samples,
+    falls back to returning the original arrays unchanged (with a warning).
+    """
+    try:
+        from imblearn.over_sampling import SMOTE
+    except ImportError:
+        logger.warning(
+            "imbalanced-learn not installed — SMOTE skipped. "
+            "Install with: pip install imbalanced-learn"
+        )
+        return x_train, y_train
+
+    counts = np.bincount(y_train)
+    min_count = int(counts[counts > 0].min())
+    if min_count < 2:
+        logger.warning(
+            "SMOTE skipped: minority class has only %d sample(s). "
+            "Need at least 2 per class.",
+            min_count,
+        )
+        return x_train, y_train
+
+    # k_neighbors must be < min_count
+    k_neighbors = min(5, min_count - 1)
+    smote = SMOTE(random_state=seed, k_neighbors=k_neighbors)
+    try:
+        x_resampled, y_resampled = smote.fit_resample(x_train, y_train)
+        logger.info(
+            "SMOTE applied to training split only: %d → %d samples",
+            len(y_train),
+            len(y_resampled),
+        )
+        return x_resampled, y_resampled
+    except Exception as exc:
+        logger.warning("SMOTE failed (%s) — using original training data.", exc)
+        return x_train, y_train
+
+
 def _build_tree_model(model_type: str, seed: int, num_classes: int):
     if model_type == "rf":
         return RandomForestClassifier(
@@ -567,6 +615,9 @@ def train_one_model(
             x_test = graph.x[graph.test_mask].cpu().numpy()
             y_test = graph.y[graph.test_mask].cpu().numpy()
 
+            # SMOTE applied to training split ONLY — val/test are never touched
+            x_train, y_train = _apply_smote_train_only(x_train, y_train, seed=seed)
+
             start = time.time()
             model.fit(x_train, y_train)
             train_seconds = float(time.time() - start)
@@ -599,6 +650,9 @@ def train_one_model(
             y_train = train_data.y.cpu().numpy()
             x_test = test_data.x.cpu().numpy()
             y_test = test_data.y.cpu().numpy()
+
+            # SMOTE applied to training split ONLY — val/test are never touched
+            x_train, y_train = _apply_smote_train_only(x_train, y_train, seed=seed)
 
             start = time.time()
             model.fit(x_train, y_train)

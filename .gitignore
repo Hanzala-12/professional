@@ -14,12 +14,13 @@ data/
 *.csv
 *.pcap
 
-# Model checkpoints
+# Model checkpoints and results
 results/models/*.pt
 results/models/*.joblib
 results/models/*.json
 results/runs/*.json
 results/plots/*.png
+results/tables/*.csv
 results/*.txt
 results/*.csv
 
@@ -43,6 +44,17 @@ Thumbs.db
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.cache/
 
-# Temporary notebook fix scripts
+# Internal development files (not for public repo)
+TODO.md
+COMPLETION_REPORT.md
+IMPLEMENTATION_SUMMARY.md
+QUICKSTART.md
+check_data.py
+THREAT_MODEL.md
+
+# Temporary files
 fix_notebook*.py
+*.tmp
+*.bak

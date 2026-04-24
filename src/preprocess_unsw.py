@@ -359,6 +359,8 @@ def encode_labels(df: pd.DataFrame) -> pd.DataFrame:
                 "Multi-class attack identification will be unavailable."
             )
             df["label_mc"] = df["label"].astype(int)
+            df = df.drop(columns=["label"])
+            df = df.rename(columns={"label_mc": "label"})
         else:
             logger.error("Neither 'attack_cat' nor 'label' column found.")
             sys.exit(1)
@@ -371,6 +373,10 @@ def encode_labels(df: pd.DataFrame) -> pd.DataFrame:
         logger.warning("Unmapped attack_cat values (dropped): %s", unmapped.tolist())
     df = df.dropna(subset=["label_mc"]).copy()
     df["label_mc"] = df["label_mc"].astype(int)
+    
+    # Drop old label column if it exists before renaming
+    if "label" in df.columns:
+        df = df.drop(columns=["label"])
     df = df.rename(columns={"label_mc": "label"})
 
     dist = df["label"].value_counts().sort_index()
@@ -499,6 +505,11 @@ def select_features(df: pd.DataFrame, extra_cols: list[str]) -> tuple[pd.DataFra
 
 def handle_missing(df: pd.DataFrame, feature_cols: list[str]) -> pd.DataFrame:
     """Replace ±inf with NaN; fill NaN with per-column median."""
+    # Convert all feature columns to numeric, coercing errors to NaN
+    for col in feature_cols:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+    
     df[feature_cols] = df[feature_cols].replace([np.inf, -np.inf], np.nan)
     nan_counts = df[feature_cols].isna().sum()
     bad = nan_counts[nan_counts > 0]

@@ -129,6 +129,19 @@ def main() -> None:
         ]
     )
 
+    run_step(
+        [
+            py,
+            "src/generate_tables.py",
+            "--split_mode",
+            args.split_mode,
+            "--window_size",
+            str(args.window_size),
+            "--dataset",
+            args.dataset,
+        ]
+    )
+
     print("[run_all] pipeline complete")
 
 
